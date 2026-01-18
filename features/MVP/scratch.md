@@ -6,21 +6,35 @@
 
 ## Current Focus
 
-Setting up project structure and planning system. Next: define specific MVP features.
+Plan complete. Ready to start Phase 1: Data Collection.
 
-## Questions
+## Next Steps
 
-- Should MVP produce any audio output, or purely text analysis?
-- What's the minimum "explain transition" output? Just compatibility score, or full paragraph?
-- Do we need a database for MVP, or just analyze files on-demand?
+1. Curate list of 25 club/EDM songs
+2. Write download.py script with yt-dlp
+3. Create songs/ folder (gitignored)
 
-## Ideas to Explore
+## Quick Commands
 
-- "DJ teacher mode" - explain like teaching a beginner
-- Side-by-side comparison: "Track A vs Track B"
-- Could visualize energy curves in terminal (ASCII?)
+```bash
+# Install yt-dlp
+pip install yt-dlp
+
+# Download single song
+yt-dlp -x --audio-format mp3 --audio-quality 0 "URL"
+
+# Install librosa + allin1
+pip install librosa
+pip install git+https://github.com/mir-aidj/all-in-one
+```
+
+## Groq Setup
+
+- API: https://console.groq.com
+- Free tier: 30 req/min
+- Model: llama-3.1-70b-versatile or mixtral-8x7b
 
 ## Temp Notes
 
-- allin1 install: `pip install git+https://github.com/mir-aidj/all-in-one`
-- librosa basic usage in RESEARCH.md
+- wavesurfer.js docs: https://wavesurfer.xyz/
+- Need to gitignore songs/ folder

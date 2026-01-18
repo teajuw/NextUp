@@ -7,36 +7,140 @@
 | Branch | MVP |
 | Last session | 2026-01-17 |
 | Blocking | none |
-| Next action | Define specific MVP features and cut scope |
+| Next action | Phase 1 - Find top 25 club songs |
 
 ---
 
 ## Plan
 
 ### Goal
-Build the minimum viable product that proves the concept: analyze audio tracks and explain why transitions between them would work (or not).
+Full-stack proof of concept: download songs, analyze with librosa, store in DB, display stats + waveforms, and use LLM to explain transitions.
 
-### Scope
-- [ ] Track analysis engine (BPM, key, energy)
-- [ ] Structure detection (intro, verse, chorus, outro)
-- [ ] Camelot wheel implementation
-- [ ] Compatibility scoring between two tracks
-- [ ] Transition explainer (natural language output)
-- [ ] CLI interface for testing
+### Tech Stack
+| Layer | Tech |
+|-------|------|
+| Song download | yt-dlp |
+| Audio analysis | librosa, allin1 |
+| Database | SQLite |
+| Backend | Python (FastAPI) |
+| LLM | Groq (free tier) |
+| Frontend | React + wavesurfer.js |
+| Graphing | wavesurfer.js (waveforms), custom (Camelot wheel) |
 
-### Out of Scope
-- Stem separation (later feature)
-- Actual audio mixing/playback
-- Web UI / API
-- Streaming service integration
+---
+
+## Phases
+
+### Phase 1: Data Collection
+- [ ] Find top 25 club/EDM songs (curate list)
+- [ ] Create yt-dlp download script
+- [ ] Download 25 songs to local storage
+
+### Phase 2: Analysis Pipeline
+- [ ] Create SQLite schema for track data
+- [ ] Create librosa analysis script (BPM, key, energy, tempo)
+- [ ] Add allin1 structure detection (intro/verse/chorus/outro)
+- [ ] Add Camelot key conversion
+- [ ] Run analysis on all 25 songs, populate DB
+
+### Phase 3: Backend API
+- [ ] FastAPI setup
+- [ ] GET /tracks - list all tracks with stats
+- [ ] GET /tracks/{id} - single track details
+- [ ] GET /tracks/{id}/waveform - waveform data
+- [ ] POST /compare - compare two tracks, get compatibility
+- [ ] POST /explain - Groq LLM explains transition
+
+### Phase 4: Frontend
+- [ ] React app setup
+- [ ] Track list view (display BPM, key, energy, etc.)
+- [ ] Single track view with wavesurfer.js waveform
+- [ ] Two-track comparison view
+- [ ] LLM explanation display
+
+### Phase 5: Camelot Visualization (Optional)
+- [ ] Camelot wheel component
+- [ ] Highlight compatible keys
+- [ ] Show current track position on wheel
+
+---
+
+## Scope
+
+### In Scope (MVP)
+- 25 songs, downloaded locally
+- BPM, key (Camelot), energy, structure analysis
+- SQLite storage
+- React frontend with waveforms
+- Groq LLM for transition explanations
+- Track stats display
+
+### Out of Scope (Later)
+- Stem separation
+- Actual audio playback/mixing
+- More than 25 songs
+- User uploads
 - Real-time analysis
+- Authentication
 
-### Tech/Approach
-- librosa for BPM, energy, spectral features
-- allin1 for structure segmentation
-- Custom Camelot wheel logic (from RESEARCH.md)
-- Claude API for natural language explanations
-- Click/Typer for CLI
+---
+
+## File Structure (Planned)
+
+```
+features/MVP/
+├── CLAUDE.md
+├── MEMORY.md
+├── scratch.md
+├── src/
+│   ├── scripts/
+│   │   ├── download.py       # yt-dlp wrapper
+│   │   ├── analyze.py        # librosa + allin1 analysis
+│   │   └── populate_db.py    # run analysis, save to DB
+│   ├── api/
+│   │   ├── main.py           # FastAPI app
+│   │   ├── routes/
+│   │   └── schemas.py        # Pydantic models
+│   ├── db/
+│   │   ├── database.py       # SQLite connection
+│   │   ├── models.py         # SQLAlchemy models
+│   │   └── tracks.db         # SQLite file
+│   └── llm/
+│       └── groq_client.py    # Groq API wrapper
+├── frontend/
+│   ├── package.json
+│   ├── src/
+│   │   ├── App.jsx
+│   │   ├── components/
+│   │   │   ├── TrackList.jsx
+│   │   │   ├── WaveformView.jsx
+│   │   │   ├── CompareView.jsx
+│   │   │   └── CamelotWheel.jsx
+│   │   └── api/
+│   └── public/
+├── songs/                     # Downloaded MP3s (gitignored)
+└── requirements.txt
+```
+
+---
+
+## Database Schema (Planned)
+
+```sql
+CREATE TABLE tracks (
+    id INTEGER PRIMARY KEY,
+    filename TEXT NOT NULL,
+    title TEXT,
+    artist TEXT,
+    bpm REAL,
+    key TEXT,              -- e.g., "8A"
+    energy REAL,           -- 0.0 to 1.0
+    duration REAL,         -- seconds
+    structure JSON,        -- [{label: "intro", start: 0, end: 32}, ...]
+    waveform_data BLOB,    -- or separate file
+    analyzed_at TIMESTAMP
+);
+```
 
 ---
 
@@ -45,23 +149,26 @@ Build the minimum viable product that proves the concept: analyze audio tracks a
 ### 2026-01-17
 - Completed initial research phase (see RESEARCH.md)
 - Defined project scope: DJ education tool, not auto-DJ
-- Researched djay Pro - it handles performance, we handle education
-- Designed documentation/tracking system (this structure)
-- Key insight: focus on explaining WHY, not just executing
+- Designed documentation/tracking system
+- Chose tech stack: yt-dlp, librosa, SQLite, FastAPI, React, Groq
+- Decided on 25 songs for proof of concept
 
 ---
 
 ## Decisions
 
-1. **Local files only for MVP** - Spotify API too restricted, simplifies scope
-2. **CLI first** - Prove the logic works before building UI
-3. **Education focus** - We explain transitions, djay executes them
+1. **25 songs for MVP** - Enough variety, fast to download/analyze
+2. **Groq over Claude** - Free tier for MVP
+3. **React + wavesurfer.js** - Best waveform support
+4. **SQLite** - Simple, no setup, good enough for 25 tracks
+5. **Local files only** - Download via yt-dlp, no streaming APIs
 
 ---
 
 ## Notes
 
-- RESEARCH.md has detailed tech stack recommendations
-- Camelot wheel implementation is already sketched in RESEARCH.md
-- allin1 library looks promising for structure detection
-- Consider: should MVP include any audio output, or purely analysis?
+- yt-dlp is the maintained fork of youtube-dl
+- Groq free tier: 30 requests/minute, should be plenty
+- wavesurfer.js can zoom/scroll waveforms, supports regions
+- Camelot wheel visualization is optional stretch goal
+- Songs folder should be gitignored (copyright)
