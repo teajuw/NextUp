@@ -63,6 +63,15 @@ Full-stack proof of concept: download songs, analyze with librosa, store in DB, 
 - [ ] Highlight compatible keys
 - [ ] Show current track position on wheel
 
+### Phase 6: Demo & Presentation
+- [ ] Pipeline diagram (visual flowchart: song → analysis → DB → API → UI)
+- [ ] Architecture diagram (tech stack visualization)
+- [ ] Demo script (what to show, in what order)
+- [ ] "How it works" walkthrough for non-technical audience
+- [ ] Before/after comparison (manual DJ research vs. our tool)
+- [ ] Screen recording or live demo prep
+- [ ] One-pager summary (problem, solution, tech, future vision)
+
 ---
 
 ## Scope
