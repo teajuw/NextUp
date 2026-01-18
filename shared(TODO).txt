@@ -1,0 +1,23 @@
+# Shared Code Directory - TODO
+
+This folder will contain code shared across multiple features.
+
+## When to Create
+Once 2+ features need the same utilities, extract them here.
+
+## Potential Contents
+- shared/
+  - audio/           # Audio loading, format conversion
+  - camelot.py       # Key compatibility logic
+  - models.py        # Shared data structures (Track, Segment, etc.)
+  - db.py            # Database connection/queries
+  - config.py        # Shared configuration
+
+## How to Use
+Features import from shared:
+  from shared.camelot import get_compatible_keys
+  from shared.models import Track
+
+## When NOT to Use
+- Code only used by one feature stays in that feature's folder
+- Don't prematurely abstract - wait for actual duplication
