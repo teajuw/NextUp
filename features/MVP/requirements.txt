@@ -1,0 +1,14 @@
+# Download
+yt-dlp
+
+# Analysis (Phase 2)
+librosa
+numpy
+sqlalchemy
+
+# API (Phase 3)
+fastapi
+uvicorn
+
+# LLM (Phase 3)
+groq

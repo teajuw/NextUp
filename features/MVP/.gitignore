@@ -1,0 +1,14 @@
+# Downloaded songs (copyright)
+songs/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Database
+*.db
+
+# Environment
+.env

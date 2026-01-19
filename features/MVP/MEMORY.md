@@ -3,11 +3,11 @@
 ## Status
 | Field | Value |
 |-------|-------|
-| Phase | planning |
+| Phase | Phase 1 - Data Collection |
 | Branch | MVP |
-| Last session | 2026-01-17 |
+| Last session | 2026-01-18 |
 | Blocking | none |
-| Next action | Phase 1 - Find top 25 club songs |
+| Next action | Create songs.txt with 25 tracks, run download |
 
 ---
 
@@ -154,6 +154,13 @@ CREATE TABLE tracks (
 ---
 
 ## Progress
+
+### 2026-01-18
+- Created download.py script (yt-dlp wrapper)
+- Created .gitignore (songs/, pycache, .db, .env)
+- Created requirements.txt with all MVP dependencies
+- Found playlist: "100 Most Iconic EDM Songs" (Spotify)
+- Next: create songs.txt and download first 25
 
 ### 2026-01-17
 - Completed initial research phase (see RESEARCH.md)

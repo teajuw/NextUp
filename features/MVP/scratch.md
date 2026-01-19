@@ -6,13 +6,17 @@
 
 ## Current Focus
 
-Plan complete. Ready to start Phase 1: Data Collection.
+Phase 1: Data Collection - downloading 25 songs
 
 ## Next Steps
 
-1. Curate list of 25 club/EDM songs
-2. Write download.py script with yt-dlp
-3. Create songs/ folder (gitignored)
+1. Create songs.txt with YouTube search queries for 25 tracks
+2. Run download.py on songs.txt
+3. Verify all 25 downloaded successfully
+
+## Playlist Source
+
+"100 Most Iconic EDM Songs" (Spotify) - using first 25 tracks
 
 ## Quick Commands
 
