@@ -1,0 +1,19 @@
+# API
+fastapi>=0.104.0
+uvicorn>=0.24.0
+python-dotenv>=1.0.0
+httpx>=0.25.0
+
+# Database
+sqlalchemy>=2.0.0
+
+# Audio analysis - multi-library approach
+librosa>=0.10.0      # Energy, peaks, basic features
+madmom>=0.17.0       # BPM detection (neural network)
+essentia>=2.1b6      # Key detection (Krumhansl-Schmuckler)
+allin1>=1.0.0        # Structure detection (deep learning)
+numpy>=1.24.0
+pydub>=0.25.0
+
+# YouTube download
+yt-dlp>=2023.11.0

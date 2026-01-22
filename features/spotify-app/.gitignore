@@ -1,0 +1,18 @@
+# Environment
+.env
+__pycache__/
+*.pyc
+
+# Database
+*.db
+
+# Songs (copyrighted)
+songs/*.mp3
+
+# Node
+node_modules/
+dist/
+
+# IDE
+.vscode/
+.idea/
