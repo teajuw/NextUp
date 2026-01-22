@@ -6,17 +6,19 @@
 
 ## Current Focus
 
-Phase 1: Data Collection - downloading 25 songs
+Phase 3: Backend API
 
 ## Next Steps
 
-1. Create songs.txt with YouTube search queries for 25 tracks
-2. Run download.py on songs.txt
-3. Verify all 25 downloaded successfully
+1. FastAPI setup with routes
+2. GET /tracks endpoint
+3. POST /compare endpoint
+4. Groq LLM integration for explanations
 
-## Playlist Source
+## Tech Debt
 
-"100 Most Iconic EDM Songs" (Spotify) - using first 25 tracks
+- Numba cache workaround in analyze.py (NUMBA_CACHE_DIR=/tmp/numba_cache)
+- allin1 structure detection skipped for now
 
 ## Quick Commands
 

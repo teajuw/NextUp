@@ -4,7 +4,12 @@ yt-dlp
 # Analysis (Phase 2)
 librosa
 numpy
+pydub
 sqlalchemy
+
+# Structure detection (optional, slower)
+# pip install git+https://github.com/mir-aidj/all-in-one
+# allin1
 
 # API (Phase 3)
 fastapi
