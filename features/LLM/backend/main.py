@@ -32,8 +32,9 @@ from analyzers.bpm import detect_bpm
 from analyzers.key import detect_key
 from analyzers.structure import detect_structure
 from cache import hash_file, get_cached, store_cached
-from importers.spotify import SpotifyClient
-from importers.youtube import find_best_match, download_audio
+
+# spotDL for Spotify -> YouTube downloads
+from spotdl import Spotdl
 
 # Lazy imports for PANNs and stem energy (heavy dependencies)
 _panns_available = None
@@ -342,205 +343,274 @@ async def health():
 
 
 # ============================================================================
-# Spotify Import Models
+# Spotify Import (via spotDL)
 # ============================================================================
 
-class SpotifyTrack(BaseModel):
-    """Track metadata from Spotify."""
+# Music library location: ~/Music/REMI/{artist}/{title}.mp3
+MUSIC_DIR = Path.home() / "Music" / "REMI"
+MUSIC_DIR.mkdir(parents=True, exist_ok=True)
+
+# spotDL instance (initialized lazily)
+_spotdl: Spotdl | None = None
+
+
+import asyncio
+import concurrent.futures
+
+# Thread pool for spotDL operations
+_executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+
+# Per-thread spotDL instance (to avoid event loop issues)
+import threading
+_thread_local = threading.local()
+
+
+def get_spotdl_for_thread() -> Spotdl:
+    """Get spotDL instance for current thread (creates one if needed)."""
+    if not hasattr(_thread_local, 'spotdl'):
+        from dotenv import load_dotenv
+        load_dotenv()
+        # Each thread gets its own spotDL with its own event loop
+        _thread_local.spotdl = Spotdl(
+            client_id=os.getenv("SPOTIFY_CLIENT_ID"),
+            client_secret=os.getenv("SPOTIFY_CLIENT_SECRET"),
+            downloader_settings={
+                "output": str(MUSIC_DIR / "{artist}" / "{title}.{output-ext}"),
+                "format": "mp3",
+                "threads": 2,
+            },
+        )
+    return _thread_local.spotdl
+
+
+def spotdl_search(queries):
+    """Thread-safe spotDL search."""
+    return get_spotdl_for_thread().search(queries)
+
+
+def spotdl_download(song):
+    """Thread-safe spotDL download."""
+    return get_spotdl_for_thread().download(song)
+
+
+class TrackInfo(BaseModel):
+    """Track metadata from Spotify (via spotDL)."""
     spotify_id: str
     name: str
     artist: str
     artists: list[str]
     album: str
-    duration_ms: int
+    duration: int  # seconds
     cover_url: str | None
-    release_date: str
-    spotify_url: str
-
-
-class SpotifyPlaylist(BaseModel):
-    """Playlist metadata from Spotify."""
-    id: str
-    name: str
-    description: str
-    owner: str
-    cover_url: str | None
-    tracks: list[SpotifyTrack]
-    total: int
+    genres: list[str]
+    url: str
+    # Local file info (if downloaded)
+    filepath: str | None = None
+    downloaded: bool = False
 
 
 class ImportResult(BaseModel):
-    """Result of importing a track."""
+    """Result of downloading a track."""
     spotify_id: str
     name: str
     artist: str
-    status: str  # "downloaded", "downloading", "failed", "cached"
-    youtube_id: str | None = None
-    confidence: str | None = None  # "high", "low"
+    status: str  # "downloaded", "exists", "failed"
     filepath: str | None = None
     error: str | None = None
 
 
-# ============================================================================
-# Import Endpoints
-# ============================================================================
-
-# Tracks directory for downloaded audio
-TRACKS_DIR = Path(__file__).parent / "tracks"
-TRACKS_DIR.mkdir(exist_ok=True)
-
-# Spotify client (initialized lazily)
-_spotify_client: SpotifyClient | None = None
-
-
-def get_spotify() -> SpotifyClient:
-    global _spotify_client
-    if _spotify_client is None:
-        from dotenv import load_dotenv
-        load_dotenv()
-        _spotify_client = SpotifyClient()
-    return _spotify_client
-
-
-@app.get("/import/search", response_model=list[SpotifyTrack])
-async def search_spotify(q: str, limit: int = 10):
-    """Search Spotify for tracks."""
-    spotify = get_spotify()
-    tracks = await spotify.search_tracks(q, limit=limit)
-    return [SpotifyTrack(**t) for t in tracks]
-
-
-@app.get("/import/track/{spotify_id}", response_model=SpotifyTrack)
-async def get_spotify_track(spotify_id: str):
-    """Get track metadata from Spotify."""
-    spotify = get_spotify()
-    track = await spotify.get_track(spotify_id)
-    return SpotifyTrack(**track)
-
-
-@app.get("/import/playlist/{playlist_id}", response_model=SpotifyPlaylist)
-async def get_spotify_playlist(playlist_id: str):
-    """Get playlist with all tracks from Spotify."""
-    spotify = get_spotify()
-    playlist = await spotify.get_playlist(playlist_id)
-    return SpotifyPlaylist(
-        id=playlist["id"],
-        name=playlist["name"],
-        description=playlist["description"],
-        owner=playlist["owner"],
-        cover_url=playlist["cover_url"],
-        tracks=[SpotifyTrack(**t) for t in playlist["tracks"]],
-        total=playlist["total"],
+def song_to_track_info(song, filepath: str | None = None) -> TrackInfo:
+    """Convert spotDL Song to our TrackInfo model."""
+    return TrackInfo(
+        spotify_id=song.song_id,
+        name=song.name,
+        artist=song.artist,
+        artists=song.artists,
+        album=song.album_name or "",
+        duration=song.duration,
+        cover_url=song.cover_url,
+        genres=song.genres or [],
+        url=song.url,
+        filepath=filepath,
+        downloaded=filepath is not None and Path(filepath).exists(),
     )
 
 
-@app.post("/import/download/{spotify_id}", response_model=ImportResult)
+def find_track_file(artist: str, title: str) -> Path | None:
+    """Find if a track is already downloaded."""
+    # Sanitize for filesystem (spotDL does this internally)
+    import re
+    def sanitize(s):
+        return re.sub(r'[<>:"/\\|?*]', '', s).strip()
+
+    artist_dir = MUSIC_DIR / sanitize(artist)
+    if not artist_dir.exists():
+        return None
+
+    expected = artist_dir / f"{sanitize(title)}.mp3"
+    if expected.exists():
+        return expected
+
+    # Fuzzy match in case of slight differences
+    for f in artist_dir.glob("*.mp3"):
+        if sanitize(title).lower() in f.stem.lower():
+            return f
+
+    return None
+
+
+@app.get("/import/search")
+async def search_spotify(q: str, limit: int = 10):
+    """Search Spotify for tracks."""
+    loop = asyncio.get_event_loop()
+
+    # Run spotDL search in executor (thread-safe)
+    songs = await loop.run_in_executor(_executor, spotdl_search, [q])
+
+    results = []
+    for song in songs[:limit]:
+        filepath = find_track_file(song.artist, song.name)
+        results.append(song_to_track_info(song, str(filepath) if filepath else None))
+
+    return results
+
+
+@app.get("/import/track/{spotify_id}")
+async def get_track_info(spotify_id: str):
+    """Get track metadata from Spotify."""
+    loop = asyncio.get_event_loop()
+
+    url = f"https://open.spotify.com/track/{spotify_id}"
+    songs = await loop.run_in_executor(_executor, spotdl_search, [url])
+
+    if not songs:
+        raise HTTPException(status_code=404, detail="Track not found on Spotify")
+
+    song = songs[0]
+    filepath = find_track_file(song.artist, song.name)
+    return song_to_track_info(song, str(filepath) if filepath else None)
+
+
+@app.get("/import/playlist/{playlist_id}")
+async def get_playlist_tracks(playlist_id: str):
+    """Get all tracks from a Spotify playlist."""
+    loop = asyncio.get_event_loop()
+
+    url = f"https://open.spotify.com/playlist/{playlist_id}"
+    songs = await loop.run_in_executor(_executor, spotdl_search, [url])
+
+    tracks = []
+    for song in songs:
+        filepath = find_track_file(song.artist, song.name)
+        tracks.append(song_to_track_info(song, str(filepath) if filepath else None))
+
+    return {
+        "playlist_id": playlist_id,
+        "tracks": tracks,
+        "total": len(tracks),
+    }
+
+
+@app.post("/import/download/{spotify_id}")
 async def download_track(spotify_id: str):
     """
-    Download a track from YouTube based on Spotify metadata.
+    Download a track via spotDL (Spotify -> YouTube -> MP3).
 
-    Flow: Spotify ID -> Get metadata -> Search YouTube -> Download best match
+    Saves to ~/Music/REMI/{artist}/{title}.mp3
     """
-    # Check if already downloaded
-    filepath = TRACKS_DIR / f"{spotify_id}.mp3"
-    if filepath.exists():
-        return ImportResult(
-            spotify_id=spotify_id,
-            name="(cached)",
-            artist="(cached)",
-            status="cached",
-            filepath=str(filepath),
-        )
+    loop = asyncio.get_event_loop()
 
-    # Get track metadata from Spotify
-    spotify = get_spotify()
-    try:
-        track = await spotify.get_track(spotify_id)
-    except Exception as e:
+    # Get track info first
+    url = f"https://open.spotify.com/track/{spotify_id}"
+    songs = await loop.run_in_executor(_executor, spotdl_search, [url])
+
+    if not songs:
         return ImportResult(
             spotify_id=spotify_id,
             name="",
             artist="",
             status="failed",
-            error=f"Spotify error: {e}",
+            error="Track not found on Spotify",
         )
 
-    # Find best YouTube match
-    match = find_best_match(
-        track_name=track["name"],
-        artist_name=track["artist"],
-        duration_ms=track["duration_ms"],
-    )
+    song = songs[0]
 
-    if not match:
+    # Check if already downloaded
+    existing = find_track_file(song.artist, song.name)
+    if existing:
         return ImportResult(
             spotify_id=spotify_id,
-            name=track["name"],
-            artist=track["artist"],
+            name=song.name,
+            artist=song.artist,
+            status="exists",
+            filepath=str(existing),
+        )
+
+    # Download via spotDL (thread-safe)
+    try:
+        result = await loop.run_in_executor(_executor, spotdl_download, song)
+        downloaded_song, filepath = result
+
+        if filepath:
+            return ImportResult(
+                spotify_id=spotify_id,
+                name=song.name,
+                artist=song.artist,
+                status="downloaded",
+                filepath=str(filepath),
+            )
+        else:
+            return ImportResult(
+                spotify_id=spotify_id,
+                name=song.name,
+                artist=song.artist,
+                status="failed",
+                error="Download failed - no YouTube match found",
+            )
+    except Exception as e:
+        return ImportResult(
+            spotify_id=spotify_id,
+            name=song.name,
+            artist=song.artist,
             status="failed",
-            error="No YouTube match found",
-        )
-
-    if match["confidence"] == "failed":
-        return ImportResult(
-            spotify_id=spotify_id,
-            name=track["name"],
-            artist=track["artist"],
-            status="failed",
-            youtube_id=match["id"],
-            confidence=match["confidence"],
-            error=f"Match confidence too low (score: {match['score']})",
-        )
-
-    # Download audio
-    success = download_audio(match["id"], filepath)
-
-    if success:
-        return ImportResult(
-            spotify_id=spotify_id,
-            name=track["name"],
-            artist=track["artist"],
-            status="downloaded",
-            youtube_id=match["id"],
-            confidence=match["confidence"],
-            filepath=str(filepath),
-        )
-    else:
-        return ImportResult(
-            spotify_id=spotify_id,
-            name=track["name"],
-            artist=track["artist"],
-            status="failed",
-            youtube_id=match["id"],
-            confidence=match["confidence"],
-            error="Download failed",
+            error=str(e),
         )
 
 
-@app.get("/tracks")
-async def list_tracks():
-    """List all downloaded tracks."""
+@app.get("/library")
+async def list_library():
+    """List all downloaded tracks in the music library."""
     tracks = []
-    for filepath in TRACKS_DIR.glob("*.mp3"):
-        tracks.append({
-            "spotify_id": filepath.stem,
-            "filepath": str(filepath),
-            "size_mb": round(filepath.stat().st_size / (1024 * 1024), 2),
-        })
-    return {"tracks": tracks, "total": len(tracks)}
+
+    for artist_dir in MUSIC_DIR.iterdir():
+        if not artist_dir.is_dir():
+            continue
+
+        for filepath in artist_dir.glob("*.mp3"):
+            tracks.append({
+                "artist": artist_dir.name,
+                "title": filepath.stem,
+                "filepath": str(filepath),
+                "size_mb": round(filepath.stat().st_size / (1024 * 1024), 2),
+            })
+
+    # Sort by artist, then title
+    tracks.sort(key=lambda t: (t["artist"].lower(), t["title"].lower()))
+
+    return {"tracks": tracks, "total": len(tracks), "directory": str(MUSIC_DIR)}
 
 
-@app.get("/tracks/{spotify_id}/audio")
-async def serve_audio(spotify_id: str):
+@app.get("/library/audio")
+async def serve_audio(artist: str, title: str):
     """Serve audio file for playback."""
     from fastapi.responses import FileResponse
 
-    filepath = TRACKS_DIR / f"{spotify_id}.mp3"
-    if not filepath.exists():
+    filepath = find_track_file(artist, title)
+    if not filepath or not filepath.exists():
         raise HTTPException(status_code=404, detail="Track not found")
 
     return FileResponse(
         filepath,
         media_type="audio/mpeg",
-        filename=f"{spotify_id}.mp3",
+        filename=filepath.name,
     )
