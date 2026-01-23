@@ -32,6 +32,8 @@ from analyzers.bpm import detect_bpm
 from analyzers.key import detect_key
 from analyzers.structure import detect_structure
 from cache import hash_file, get_cached, store_cached
+from importers.spotify import SpotifyClient
+from importers.youtube import find_best_match, download_audio
 
 # Lazy imports for PANNs and stem energy (heavy dependencies)
 _panns_available = None
@@ -337,3 +339,208 @@ async def health():
         "chef": "cooking",
         "panns": panns_status
     }
+
+
+# ============================================================================
+# Spotify Import Models
+# ============================================================================
+
+class SpotifyTrack(BaseModel):
+    """Track metadata from Spotify."""
+    spotify_id: str
+    name: str
+    artist: str
+    artists: list[str]
+    album: str
+    duration_ms: int
+    cover_url: str | None
+    release_date: str
+    spotify_url: str
+
+
+class SpotifyPlaylist(BaseModel):
+    """Playlist metadata from Spotify."""
+    id: str
+    name: str
+    description: str
+    owner: str
+    cover_url: str | None
+    tracks: list[SpotifyTrack]
+    total: int
+
+
+class ImportResult(BaseModel):
+    """Result of importing a track."""
+    spotify_id: str
+    name: str
+    artist: str
+    status: str  # "downloaded", "downloading", "failed", "cached"
+    youtube_id: str | None = None
+    confidence: str | None = None  # "high", "low"
+    filepath: str | None = None
+    error: str | None = None
+
+
+# ============================================================================
+# Import Endpoints
+# ============================================================================
+
+# Tracks directory for downloaded audio
+TRACKS_DIR = Path(__file__).parent / "tracks"
+TRACKS_DIR.mkdir(exist_ok=True)
+
+# Spotify client (initialized lazily)
+_spotify_client: SpotifyClient | None = None
+
+
+def get_spotify() -> SpotifyClient:
+    global _spotify_client
+    if _spotify_client is None:
+        from dotenv import load_dotenv
+        load_dotenv()
+        _spotify_client = SpotifyClient()
+    return _spotify_client
+
+
+@app.get("/import/search", response_model=list[SpotifyTrack])
+async def search_spotify(q: str, limit: int = 10):
+    """Search Spotify for tracks."""
+    spotify = get_spotify()
+    tracks = await spotify.search_tracks(q, limit=limit)
+    return [SpotifyTrack(**t) for t in tracks]
+
+
+@app.get("/import/track/{spotify_id}", response_model=SpotifyTrack)
+async def get_spotify_track(spotify_id: str):
+    """Get track metadata from Spotify."""
+    spotify = get_spotify()
+    track = await spotify.get_track(spotify_id)
+    return SpotifyTrack(**track)
+
+
+@app.get("/import/playlist/{playlist_id}", response_model=SpotifyPlaylist)
+async def get_spotify_playlist(playlist_id: str):
+    """Get playlist with all tracks from Spotify."""
+    spotify = get_spotify()
+    playlist = await spotify.get_playlist(playlist_id)
+    return SpotifyPlaylist(
+        id=playlist["id"],
+        name=playlist["name"],
+        description=playlist["description"],
+        owner=playlist["owner"],
+        cover_url=playlist["cover_url"],
+        tracks=[SpotifyTrack(**t) for t in playlist["tracks"]],
+        total=playlist["total"],
+    )
+
+
+@app.post("/import/download/{spotify_id}", response_model=ImportResult)
+async def download_track(spotify_id: str):
+    """
+    Download a track from YouTube based on Spotify metadata.
+
+    Flow: Spotify ID -> Get metadata -> Search YouTube -> Download best match
+    """
+    # Check if already downloaded
+    filepath = TRACKS_DIR / f"{spotify_id}.mp3"
+    if filepath.exists():
+        return ImportResult(
+            spotify_id=spotify_id,
+            name="(cached)",
+            artist="(cached)",
+            status="cached",
+            filepath=str(filepath),
+        )
+
+    # Get track metadata from Spotify
+    spotify = get_spotify()
+    try:
+        track = await spotify.get_track(spotify_id)
+    except Exception as e:
+        return ImportResult(
+            spotify_id=spotify_id,
+            name="",
+            artist="",
+            status="failed",
+            error=f"Spotify error: {e}",
+        )
+
+    # Find best YouTube match
+    match = find_best_match(
+        track_name=track["name"],
+        artist_name=track["artist"],
+        duration_ms=track["duration_ms"],
+    )
+
+    if not match:
+        return ImportResult(
+            spotify_id=spotify_id,
+            name=track["name"],
+            artist=track["artist"],
+            status="failed",
+            error="No YouTube match found",
+        )
+
+    if match["confidence"] == "failed":
+        return ImportResult(
+            spotify_id=spotify_id,
+            name=track["name"],
+            artist=track["artist"],
+            status="failed",
+            youtube_id=match["id"],
+            confidence=match["confidence"],
+            error=f"Match confidence too low (score: {match['score']})",
+        )
+
+    # Download audio
+    success = download_audio(match["id"], filepath)
+
+    if success:
+        return ImportResult(
+            spotify_id=spotify_id,
+            name=track["name"],
+            artist=track["artist"],
+            status="downloaded",
+            youtube_id=match["id"],
+            confidence=match["confidence"],
+            filepath=str(filepath),
+        )
+    else:
+        return ImportResult(
+            spotify_id=spotify_id,
+            name=track["name"],
+            artist=track["artist"],
+            status="failed",
+            youtube_id=match["id"],
+            confidence=match["confidence"],
+            error="Download failed",
+        )
+
+
+@app.get("/tracks")
+async def list_tracks():
+    """List all downloaded tracks."""
+    tracks = []
+    for filepath in TRACKS_DIR.glob("*.mp3"):
+        tracks.append({
+            "spotify_id": filepath.stem,
+            "filepath": str(filepath),
+            "size_mb": round(filepath.stat().st_size / (1024 * 1024), 2),
+        })
+    return {"tracks": tracks, "total": len(tracks)}
+
+
+@app.get("/tracks/{spotify_id}/audio")
+async def serve_audio(spotify_id: str):
+    """Serve audio file for playback."""
+    from fastapi.responses import FileResponse
+
+    filepath = TRACKS_DIR / f"{spotify_id}.mp3"
+    if not filepath.exists():
+        raise HTTPException(status_code=404, detail="Track not found")
+
+    return FileResponse(
+        filepath,
+        media_type="audio/mpeg",
+        filename=f"{spotify_id}.mp3",
+    )
