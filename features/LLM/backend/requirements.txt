@@ -1,0 +1,15 @@
+# API
+fastapi>=0.100.0
+uvicorn>=0.23.0
+python-multipart>=0.0.6
+
+# Audio analysis
+essentia>=2.1b6.dev1034
+numpy>=1.24.0
+pydub>=0.25.0
+
+# Structure analysis
+allin1>=1.0.0
+
+# Utilities
+python-dotenv>=1.0.0

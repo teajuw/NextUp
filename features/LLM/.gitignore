@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.so
+venv/
+.venv/
+
+# Cache and data files
+*.db
+*.sqlite
+*.sqlite3
+
+# Audio processing artifacts
+demix/
+spec/
+*.wav
+*.mp3
+*.npy
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Node (frontend)
+node_modules/
+dist/
+.env
+.env.local
