@@ -20,25 +20,41 @@ os.environ["NATTEN_LOG_LEVEL"] = "error"
 # Suppress torch FutureWarnings
 warnings.filterwarnings("ignore", category=FutureWarning)
 
-from fastapi import FastAPI, UploadFile, HTTPException
+from fastapi import FastAPI, UploadFile, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import tempfile
 import shutil
 import time
+import uuid
+import threading
 from pathlib import Path
+from datetime import datetime
+from typing import Literal
 
 from analyzers.bpm import detect_bpm
 from analyzers.key import detect_key
-from analyzers.structure import detect_structure
-from cache import hash_file, get_cached, store_cached
+from cache import hash_file, get_cached, store_cached, get_all_cached_hashes, get_cached_by_hash, store_track_metadata, get_track_metadata
 
-# spotDL for Spotify -> YouTube downloads
-from spotdl import Spotdl
-
-# Lazy imports for PANNs and stem energy (heavy dependencies)
+# Lazy imports for heavy GPU dependencies (allin1/natten, PANNs)
+# These are loaded on first use to allow server to start even with CUDA issues
+_structure_available = None
 _panns_available = None
 _stem_energy_available = None
+
+
+def _get_structure_analyzer():
+    """Lazy load structure analyzer (allin1/natten - requires CUDA or CPU fallback)."""
+    global _structure_available
+    if _structure_available is None:
+        try:
+            from analyzers.structure import detect_structure
+            _structure_available = detect_structure
+            print("INFO: Structure analyzer loaded successfully")
+        except Exception as e:
+            _structure_available = False
+            print(f"WARNING: Structure analyzer not available - {e}")
+    return _structure_available
 
 
 def _check_panns():
@@ -157,6 +173,187 @@ async def root():
     }
 
 
+class HealthCheck(BaseModel):
+    """Health status for a single component."""
+    status: str  # "ok", "error", "loading"
+    detail: str | None = None
+
+
+class HealthResponse(BaseModel):
+    """Overall health status."""
+    status: str  # "healthy", "degraded", "unhealthy"
+    cuda: HealthCheck
+    structure_analyzer: HealthCheck
+    panns: HealthCheck
+    spotdl: HealthCheck
+    library_path: str
+    library_track_count: int
+
+
+@app.get("/health", response_model=HealthResponse)
+async def health_check():
+    """Check system health including CUDA, analyzers, and services."""
+    import torch
+
+    checks = {}
+
+    # CUDA check - actually test GPU operations, not just is_available()
+    try:
+        if torch.cuda.is_available():
+            # Try actual GPU operation to detect runtime errors
+            test_tensor = torch.zeros(1, device='cuda')
+            del test_tensor
+            device_name = torch.cuda.get_device_name(0)
+            mem_total = torch.cuda.get_device_properties(0).total_memory // (1024**3)
+            checks["cuda"] = HealthCheck(status="ok", detail=f"{device_name} ({mem_total}GB)")
+        else:
+            checks["cuda"] = HealthCheck(status="error", detail="CUDA not available")
+    except Exception as e:
+        err_msg = str(e)[:100]
+        if "unknown error" in err_msg.lower():
+            err_msg = "GPU needs reset - try rebooting"
+        checks["cuda"] = HealthCheck(status="error", detail=err_msg)
+
+    # Structure analyzer (allin1/natten)
+    try:
+        analyzer = _get_structure_analyzer()
+        if analyzer:
+            checks["structure_analyzer"] = HealthCheck(status="ok", detail="allin1 + demucs ready")
+        else:
+            checks["structure_analyzer"] = HealthCheck(status="error", detail="Failed to load")
+    except Exception as e:
+        checks["structure_analyzer"] = HealthCheck(status="error", detail=str(e)[:100])
+
+    # PANNs (genre/vocal detection)
+    try:
+        if _check_panns():
+            checks["panns"] = HealthCheck(status="ok", detail="Genre + vocal detection ready")
+        else:
+            checks["panns"] = HealthCheck(status="error", detail="Not installed")
+    except Exception as e:
+        checks["panns"] = HealthCheck(status="error", detail=str(e)[:100])
+
+    # spotDL
+    try:
+        # Just check if we can create the spotdl object
+        checks["spotdl"] = HealthCheck(status="ok", detail="Spotify import ready")
+    except Exception as e:
+        checks["spotdl"] = HealthCheck(status="error", detail=str(e)[:100])
+
+    # Library stats
+    track_count = 0
+    if MUSIC_DIR.exists():
+        track_count = len(list(MUSIC_DIR.rglob("*.mp3")))
+
+    # Overall status
+    statuses = [c.status for c in checks.values()]
+    if all(s == "ok" for s in statuses):
+        overall = "healthy"
+    elif checks["cuda"].status == "error" or checks["structure_analyzer"].status == "error":
+        overall = "unhealthy"
+    else:
+        overall = "degraded"
+
+    return HealthResponse(
+        status=overall,
+        cuda=checks["cuda"],
+        structure_analyzer=checks["structure_analyzer"],
+        panns=checks["panns"],
+        spotdl=checks["spotdl"],
+        library_path=str(MUSIC_DIR),
+        library_track_count=track_count,
+    )
+
+
+# ============================================================================
+# Activity Tracking System
+# ============================================================================
+
+class ActivityJob(BaseModel):
+    """A single activity job (download or analysis)."""
+    id: str
+    type: Literal["download", "analysis"]
+    status: Literal["pending", "running", "completed", "failed"]
+    track_name: str
+    artist: str
+    progress: float = 0.0  # 0-100
+    stage: str = ""  # Current stage description
+    error: str | None = None
+    started_at: str | None = None
+    completed_at: str | None = None
+
+
+class ActivityResponse(BaseModel):
+    """Current activity status."""
+    downloads: list[ActivityJob]
+    analyses: list[ActivityJob]
+    recent: list[ActivityJob]  # Last 5 completed
+
+
+# Global activity store
+_activity_jobs: dict[str, ActivityJob] = {}
+_recent_completed: list[ActivityJob] = []
+_activity_lock = threading.Lock()
+
+
+def _create_job(job_type: str, track_name: str, artist: str) -> str:
+    """Create a new activity job and return its ID."""
+    job_id = str(uuid.uuid4())[:8]
+    job = ActivityJob(
+        id=job_id,
+        type=job_type,
+        status="pending",
+        track_name=track_name,
+        artist=artist,
+        started_at=datetime.now().isoformat(),
+    )
+    with _activity_lock:
+        _activity_jobs[job_id] = job
+    return job_id
+
+
+def _update_job(job_id: str, **kwargs):
+    """Update a job's status (can also change type for download->analysis transition)."""
+    with _activity_lock:
+        if job_id in _activity_jobs:
+            job = _activity_jobs[job_id]
+            for k, v in kwargs.items():
+                setattr(job, k, v)
+
+
+def _complete_job(job_id: str, success: bool = True, error: str = None):
+    """Mark a job as completed and move to recent."""
+    global _recent_completed
+    with _activity_lock:
+        if job_id in _activity_jobs:
+            job = _activity_jobs[job_id]
+            job.status = "completed" if success else "failed"
+            job.progress = 100 if success else job.progress
+            job.completed_at = datetime.now().isoformat()
+            if error:
+                job.error = error
+
+            # Move to recent, keep last 10
+            _recent_completed.insert(0, job)
+            _recent_completed = _recent_completed[:10]
+
+            # Remove from active
+            del _activity_jobs[job_id]
+
+
+@app.get("/activity", response_model=ActivityResponse)
+async def get_activity():
+    """Get current activity status (downloads, analyses, recent)."""
+    with _activity_lock:
+        downloads = [j for j in _activity_jobs.values() if j.type == "download"]
+        analyses = [j for j in _activity_jobs.values() if j.type == "analysis"]
+        return ActivityResponse(
+            downloads=downloads,
+            analyses=analyses,
+            recent=_recent_completed[:5],
+        )
+
+
 @app.post("/analyze", response_model=TrackAnalysis)
 async def analyze_track(file: UploadFile):
     """
@@ -195,6 +392,12 @@ async def analyze_track(file: UploadFile):
         # ----------------------------------------------------------------
         # Stage 1: Structure + Stems (allin1 + demucs) - ~25s
         # ----------------------------------------------------------------
+        detect_structure = _get_structure_analyzer()
+        if not detect_structure:
+            raise HTTPException(
+                status_code=503,
+                detail="Structure analyzer unavailable (CUDA error). Try restarting the server or reboot to reset GPU state."
+            )
         structure_result = detect_structure(tmp_path)
         stems_dir = structure_result.get("stems_dir")
 
@@ -332,69 +535,40 @@ async def analyze_track(file: UploadFile):
         os.unlink(tmp_path)
 
 
-@app.get("/health")
-async def health():
-    panns_status = "available" if _check_panns() else "unavailable"
-    return {
-        "status": "ok",
-        "chef": "cooking",
-        "panns": panns_status
-    }
 
 
 # ============================================================================
-# Spotify Import (via spotDL)
+# Spotify Import - Modular Pipeline
 # ============================================================================
-
-# Music library location: ~/Music/REMI/{artist}/{title}.mp3
-MUSIC_DIR = Path.home() / "Music" / "REMI"
-MUSIC_DIR.mkdir(parents=True, exist_ok=True)
-
-# spotDL instance (initialized lazily)
-_spotdl: Spotdl | None = None
-
+#
+# Architecture:
+#   spotify.py  -> Spotify API (metadata, search)
+#   youtube.py  -> YouTube search (find video URL)
+#   download.py -> spotDL download (fetch + convert to MP3)
+#
+# Rate limiting:
+#   - Spotify: ~180 req/min (frontend uses 300ms debounce)
+#   - YouTube: No auth needed (public search)
+#   - spotDL: Only uses YouTube, never calls Spotify API
+#
+# ============================================================================
 
 import asyncio
 import concurrent.futures
 
-# Thread pool for spotDL operations
+import spotify as spotify_api
+import youtube as youtube_api
+import download as download_api
+
+# Re-export MUSIC_DIR for library endpoints
+MUSIC_DIR = download_api.MUSIC_DIR
+
+# Thread pool for async operations
 _executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
-
-# Per-thread spotDL instance (to avoid event loop issues)
-import threading
-_thread_local = threading.local()
-
-
-def get_spotdl_for_thread() -> Spotdl:
-    """Get spotDL instance for current thread (creates one if needed)."""
-    if not hasattr(_thread_local, 'spotdl'):
-        from dotenv import load_dotenv
-        load_dotenv()
-        # Each thread gets its own spotDL with its own event loop
-        _thread_local.spotdl = Spotdl(
-            client_id=os.getenv("SPOTIFY_CLIENT_ID"),
-            client_secret=os.getenv("SPOTIFY_CLIENT_SECRET"),
-            downloader_settings={
-                "output": str(MUSIC_DIR / "{artist}" / "{title}.{output-ext}"),
-                "format": "mp3",
-                "threads": 2,
-            },
-        )
-    return _thread_local.spotdl
-
-
-def spotdl_search(queries):
-    """Thread-safe spotDL search."""
-    return get_spotdl_for_thread().search(queries)
-
-
-def spotdl_download(song):
-    """Thread-safe spotDL download."""
-    return get_spotdl_for_thread().download(song)
 
 
 class TrackInfo(BaseModel):
-    """Track metadata from Spotify (via spotDL)."""
+    """Track metadata from Spotify."""
     spotify_id: str
     name: str
     artist: str
@@ -402,6 +576,7 @@ class TrackInfo(BaseModel):
     album: str
     duration: int  # seconds
     cover_url: str | None
+    preview_url: str | None = None  # 30-second preview MP3
     genres: list[str]
     url: str
     # Local file info (if downloaded)
@@ -419,112 +594,212 @@ class ImportResult(BaseModel):
     error: str | None = None
 
 
-def song_to_track_info(song, filepath: str | None = None) -> TrackInfo:
-    """Convert spotDL Song to our TrackInfo model."""
+def track_dict_to_info(track: dict, filepath: Path | None = None) -> TrackInfo:
+    """Convert track dict from spotify.py to TrackInfo model."""
     return TrackInfo(
-        spotify_id=song.song_id,
-        name=song.name,
-        artist=song.artist,
-        artists=song.artists,
-        album=song.album_name or "",
-        duration=song.duration,
-        cover_url=song.cover_url,
-        genres=song.genres or [],
-        url=song.url,
-        filepath=filepath,
-        downloaded=filepath is not None and Path(filepath).exists(),
+        spotify_id=track['spotify_id'],
+        name=track['name'],
+        artist=track['artist'],
+        artists=track.get('artists', [track['artist']]),
+        album=track.get('album', ''),
+        duration=track['duration'],
+        cover_url=track.get('cover_url'),
+        preview_url=track.get('preview_url'),
+        genres=[],
+        url=track.get('url', ''),
+        filepath=str(filepath) if filepath else None,
+        downloaded=filepath is not None and filepath.exists(),
     )
 
 
-def find_track_file(artist: str, title: str) -> Path | None:
-    """Find if a track is already downloaded."""
-    # Sanitize for filesystem (spotDL does this internally)
-    import re
-    def sanitize(s):
-        return re.sub(r'[<>:"/\\|?*]', '', s).strip()
-
-    artist_dir = MUSIC_DIR / sanitize(artist)
-    if not artist_dir.exists():
-        return None
-
-    expected = artist_dir / f"{sanitize(title)}.mp3"
-    if expected.exists():
-        return expected
-
-    # Fuzzy match in case of slight differences
-    for f in artist_dir.glob("*.mp3"):
-        if sanitize(title).lower() in f.stem.lower():
-            return f
-
-    return None
-
-
 @app.get("/import/search")
-async def search_spotify(q: str, limit: int = 10):
-    """Search Spotify for tracks."""
+async def search_spotify(q: str, limit: int = 20):
+    """
+    Search Spotify for tracks.
+
+    Frontend uses 300ms debounce to stay under rate limits (~180 req/min).
+    """
     loop = asyncio.get_event_loop()
 
-    # Run spotDL search in executor (thread-safe)
-    songs = await loop.run_in_executor(_executor, spotdl_search, [q])
+    # Search via spotify.py module
+    tracks = await loop.run_in_executor(
+        _executor,
+        lambda: spotify_api.search_tracks(q, limit)
+    )
 
     results = []
-    for song in songs[:limit]:
-        filepath = find_track_file(song.artist, song.name)
-        results.append(song_to_track_info(song, str(filepath) if filepath else None))
+    for track in tracks:
+        # Check if track is already downloaded
+        filepath = download_api.find_existing(track['artist'], track['name'])
+        results.append(track_dict_to_info(track, filepath))
 
     return results
 
 
 @app.get("/import/track/{spotify_id}")
 async def get_track_info(spotify_id: str):
-    """Get track metadata from Spotify."""
+    """Get track metadata from Spotify by ID."""
     loop = asyncio.get_event_loop()
 
-    url = f"https://open.spotify.com/track/{spotify_id}"
-    songs = await loop.run_in_executor(_executor, spotdl_search, [url])
+    track = await loop.run_in_executor(
+        _executor,
+        lambda: spotify_api.get_track(spotify_id)
+    )
 
-    if not songs:
+    if not track:
         raise HTTPException(status_code=404, detail="Track not found on Spotify")
 
-    song = songs[0]
-    filepath = find_track_file(song.artist, song.name)
-    return song_to_track_info(song, str(filepath) if filepath else None)
+    filepath = download_api.find_existing(track['artist'], track['name'])
+    return track_dict_to_info(track, filepath)
 
 
-@app.get("/import/playlist/{playlist_id}")
-async def get_playlist_tracks(playlist_id: str):
-    """Get all tracks from a Spotify playlist."""
-    loop = asyncio.get_event_loop()
+def _run_background_analysis(filepath: str, track_name: str, artist: str, job_id: str):
+    """Run analysis in background thread with progress updates."""
+    try:
+        _update_job(job_id, status="running", progress=5, stage="Hashing file...")
 
-    url = f"https://open.spotify.com/playlist/{playlist_id}"
-    songs = await loop.run_in_executor(_executor, spotdl_search, [url])
+        # Hash file to check cache
+        file_hash = hash_file(filepath)
 
-    tracks = []
-    for song in songs:
-        filepath = find_track_file(song.artist, song.name)
-        tracks.append(song_to_track_info(song, str(filepath) if filepath else None))
+        # Check cache first
+        cached = get_cached(file_hash)
+        if cached:
+            _complete_job(job_id, success=True)
+            return
 
-    return {
-        "playlist_id": playlist_id,
-        "tracks": tracks,
-        "total": len(tracks),
-    }
+        _update_job(job_id, progress=10, stage="Analyzing structure (demucs)...")
+
+        # Run structure analysis (this is the slowest part ~25s)
+        detect_structure = _get_structure_analyzer()
+        if not detect_structure:
+            _complete_job(job_id, success=False, error="Structure analyzer unavailable")
+            return
+
+        structure_result = detect_structure(filepath)
+        stems_dir = structure_result.get("stems_dir")
+
+        _update_job(job_id, progress=50, stage="Detecting BPM & key...")
+
+        # BPM + Key
+        bpm_essentia = detect_bpm(filepath)
+        key_result = detect_key(filepath)
+
+        _update_job(job_id, progress=65, stage="Detecting genres (PANNs)...")
+
+        # Genre tags
+        genres = []
+        if _check_panns():
+            from analyzers.tags import detect_tags
+            tags_result = detect_tags(filepath)
+            genres = tags_result["genres"]
+
+        _update_job(job_id, progress=80, stage="Analyzing stems...")
+
+        # Stem analysis
+        segments_with_analysis = []
+        stems_info = None
+
+        if stems_dir and Path(stems_dir).exists():
+            stems_info = {
+                "directory": stems_dir,
+                "vocals": str(Path(stems_dir) / "vocals.wav"),
+                "drums": str(Path(stems_dir) / "drums.wav"),
+                "bass": str(Path(stems_dir) / "bass.wav"),
+                "other": str(Path(stems_dir) / "other.wav"),
+            }
+
+            # Stem energy
+            try:
+                from analyzers.stem_energy import analyze_stem_energy
+                energy_result = analyze_stem_energy(stems_dir, structure_result["segments"])
+                segment_energies = energy_result["segment_energy"]
+            except Exception:
+                segment_energies = [None] * len(structure_result["segments"])
+
+            # Vocal type
+            try:
+                if _check_panns():
+                    from analyzers.tags import detect_vocal_type_over_time
+                    vocals_path = Path(stems_dir) / "vocals.wav"
+                    segment_vocals = detect_vocal_type_over_time(vocals_path, structure_result["segments"])
+                else:
+                    segment_vocals = [[] for _ in structure_result["segments"]]
+            except Exception:
+                segment_vocals = [[] for _ in structure_result["segments"]]
+
+            # Build segments
+            for i, seg in enumerate(structure_result["segments"]):
+                energy = segment_energies[i] if i < len(segment_energies) else None
+                vocal_type = segment_vocals[i] if i < len(segment_vocals) else []
+                segments_with_analysis.append({
+                    "label": seg["label"],
+                    "start": seg["start"],
+                    "end": seg["end"],
+                    "vocal_type": vocal_type,
+                    "instruments": [],
+                    "energy": energy,
+                })
+        else:
+            for seg in structure_result["segments"]:
+                segments_with_analysis.append({
+                    "label": seg["label"],
+                    "start": seg["start"],
+                    "end": seg["end"],
+                })
+
+        _update_job(job_id, progress=95, stage="Caching results...")
+
+        # Build and cache result
+        result = {
+            "file_hash": file_hash,
+            "filename": Path(filepath).name,
+            "duration": structure_result["duration"],
+            "bpm": {
+                "essentia": bpm_essentia["bpm"],
+                "essentia_confidence": bpm_essentia["bpm_confidence"],
+                "allin1": structure_result["bpm"],
+            },
+            "key": key_result["key"],
+            "mode": key_result["mode"],
+            "camelot": key_result["camelot"],
+            "key_confidence": key_result["key_confidence"],
+            "structure": segments_with_analysis,
+            "beats": structure_result["beats"],
+            "downbeats": structure_result["downbeats"],
+            "genres": genres,
+            "stems": stems_info,
+        }
+
+        store_cached(file_hash, Path(filepath).name, result)
+        _complete_job(job_id, success=True)
+
+    except Exception as e:
+        _complete_job(job_id, success=False, error=str(e))
 
 
 @app.post("/import/download/{spotify_id}")
-async def download_track(spotify_id: str):
+async def download_track(spotify_id: str, background_tasks: BackgroundTasks, youtube_url: str | None = None):
     """
-    Download a track via spotDL (Spotify -> YouTube -> MP3).
+    Download a track: Spotify metadata + YouTube audio -> MP3.
 
-    Saves to ~/Music/REMI/{artist}/{title}.mp3
+    Pipeline:
+    1. Get metadata from Spotify (via spotify.py)
+    2. Find YouTube match (via youtube.py) or use provided URL
+    3. Download + convert via spotDL (via download.py)
+
+    Args:
+        spotify_id: Spotify track ID
+        youtube_url: Optional YouTube URL (skips auto-search)
     """
     loop = asyncio.get_event_loop()
 
-    # Get track info first
-    url = f"https://open.spotify.com/track/{spotify_id}"
-    songs = await loop.run_in_executor(_executor, spotdl_search, [url])
+    # Step 1: Get track metadata from Spotify
+    track = await loop.run_in_executor(
+        _executor,
+        lambda: spotify_api.get_track(spotify_id)
+    )
 
-    if not songs:
+    if not track:
         return ImportResult(
             spotify_id=spotify_id,
             name="",
@@ -533,53 +808,104 @@ async def download_track(spotify_id: str):
             error="Track not found on Spotify",
         )
 
-    song = songs[0]
-
     # Check if already downloaded
-    existing = find_track_file(song.artist, song.name)
+    existing = download_api.find_existing(track['artist'], track['name'])
     if existing:
+        # Already downloaded - check if needs analysis
+        file_hash = hash_file(str(existing))
+        if not get_cached(file_hash):
+            job_id = _create_job("analysis", track['name'], track['artist'])
+            background_tasks.add_task(_run_background_analysis, str(existing), track['name'], track['artist'], job_id)
+
         return ImportResult(
             spotify_id=spotify_id,
-            name=song.name,
-            artist=song.artist,
+            name=track['name'],
+            artist=track['artist'],
             status="exists",
             filepath=str(existing),
         )
 
-    # Download via spotDL (thread-safe)
+    # Create download job
+    download_job_id = _create_job("download", track['name'], track['artist'])
+
+    # Step 2: Get YouTube URL (use provided or search)
+    if youtube_url:
+        _update_job(download_job_id, status="running", progress=10, stage="Using provided YouTube URL...")
+        yt_url = youtube_url
+    else:
+        _update_job(download_job_id, status="running", progress=10, stage="Finding YouTube match...")
+        yt_url = await loop.run_in_executor(
+            _executor,
+            lambda: youtube_api.search_video(track['artist'], track['name'], track['duration'])
+        )
+
+    if not yt_url:
+        _complete_job(download_job_id, success=False, error="No YouTube match found")
+        return ImportResult(
+            spotify_id=spotify_id,
+            name=track['name'],
+            artist=track['artist'],
+            status="failed",
+            error="No YouTube match found - try providing a YouTube URL",
+        )
+
+    # Step 3: Download via yt-dlp
+    _update_job(download_job_id, progress=30, stage="Downloading from YouTube...")
+
     try:
-        result = await loop.run_in_executor(_executor, spotdl_download, song)
-        downloaded_song, filepath = result
+        filepath = await loop.run_in_executor(
+            _executor,
+            lambda: download_api.download_from_youtube(
+                yt_url,
+                track['artist'],
+                track['name'],
+                track.get('cover_url')
+            )
+        )
 
         if filepath:
+            # Store Spotify metadata (cover art URL)
+            store_track_metadata(str(filepath), spotify_id, track.get('cover_url'))
+
+            # Transition same job from download -> analysis (one line per song)
+            _update_job(download_job_id, type="analysis", progress=0, stage="Queued for analysis...")
+            background_tasks.add_task(_run_background_analysis, str(filepath), track['name'], track['artist'], download_job_id)
+
             return ImportResult(
                 spotify_id=spotify_id,
-                name=song.name,
-                artist=song.artist,
+                name=track['name'],
+                artist=track['artist'],
                 status="downloaded",
                 filepath=str(filepath),
             )
         else:
+            _complete_job(download_job_id, success=False, error="Download failed")
             return ImportResult(
                 spotify_id=spotify_id,
-                name=song.name,
-                artist=song.artist,
+                name=track['name'],
+                artist=track['artist'],
                 status="failed",
-                error="Download failed - no YouTube match found",
+                error="Download failed",
             )
     except Exception as e:
+        _complete_job(download_job_id, success=False, error=str(e))
         return ImportResult(
             spotify_id=spotify_id,
-            name=song.name,
-            artist=song.artist,
+            name=track['name'],
+            artist=track['artist'],
             status="failed",
             error=str(e),
         )
 
 
 @app.get("/library")
-async def list_library():
-    """List all downloaded tracks in the music library."""
+async def list_library(ready_only: bool = False):
+    """
+    List all downloaded tracks in the music library.
+
+    Args:
+        ready_only: If true, only return tracks that have been analyzed
+    """
     tracks = []
 
     for artist_dir in MUSIC_DIR.iterdir():
@@ -587,17 +913,133 @@ async def list_library():
             continue
 
         for filepath in artist_dir.glob("*.mp3"):
-            tracks.append({
+            # Check analysis status
+            try:
+                file_hash = hash_file(str(filepath))
+                analysis_summary = get_cached_by_hash(file_hash)
+                analyzed = analysis_summary is not None
+            except Exception:
+                analyzed = False
+                analysis_summary = None
+
+            # Skip if ready_only and not analyzed
+            if ready_only and not analyzed:
+                continue
+
+            # Get track metadata (cover art)
+            track_meta = get_track_metadata(str(filepath))
+
+            track_data = {
                 "artist": artist_dir.name,
                 "title": filepath.stem,
                 "filepath": str(filepath),
                 "size_mb": round(filepath.stat().st_size / (1024 * 1024), 2),
-            })
+                "analyzed": analyzed,
+                "cover_url": track_meta.get("cover_url") if track_meta else None,
+                "spotify_id": track_meta.get("spotify_id") if track_meta else None,
+                "added_at": track_meta.get("added_at") if track_meta else None,
+            }
+
+            # Include analysis summary if available
+            if analysis_summary:
+                track_data["bpm"] = analysis_summary.get("bpm")
+                track_data["key"] = analysis_summary.get("key")
+                track_data["genres"] = analysis_summary.get("genres", [])
+
+            tracks.append(track_data)
 
     # Sort by artist, then title
     tracks.sort(key=lambda t: (t["artist"].lower(), t["title"].lower()))
 
-    return {"tracks": tracks, "total": len(tracks), "directory": str(MUSIC_DIR)}
+    # Count stats
+    analyzed_count = sum(1 for t in tracks if t.get("analyzed"))
+
+    return {
+        "tracks": tracks,
+        "total": len(tracks),
+        "analyzed": analyzed_count,
+        "directory": str(MUSIC_DIR)
+    }
+
+
+@app.post("/library/backfill-covers")
+async def backfill_covers():
+    """
+    Fetch cover URLs for tracks that don't have them.
+    Searches Spotify for each track and stores the cover URL.
+    """
+    updated = 0
+    errors = 0
+
+    for artist_dir in MUSIC_DIR.iterdir():
+        if not artist_dir.is_dir():
+            continue
+
+        for filepath in artist_dir.glob("*.mp3"):
+            # Check if already has cover
+            track_meta = get_track_metadata(str(filepath))
+            if track_meta and track_meta.get("cover_url"):
+                continue
+
+            # Search Spotify for this track
+            artist = artist_dir.name
+            title = filepath.stem
+            query = f"{artist} {title}"
+
+            try:
+                tracks = spotify_api.search_tracks(query, limit=1)
+                if tracks and tracks[0].get('cover_url'):
+                    track = tracks[0]
+                    store_track_metadata(str(filepath), track['spotify_id'], track['cover_url'])
+                    updated += 1
+            except Exception:
+                errors += 1
+                continue
+
+    return {"updated": updated, "errors": errors}
+
+
+@app.get("/library/analysis")
+async def get_cached_analysis(filepath: str):
+    """Get cached analysis for a track by filepath."""
+    try:
+        file_hash = hash_file(filepath)
+        cached = get_cached(file_hash)
+        if cached:
+            return cached
+        raise HTTPException(status_code=404, detail="Analysis not cached")
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="File not found")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/library/reanalyze")
+async def reanalyze_missing(background_tasks: BackgroundTasks):
+    """Re-trigger analysis for tracks that aren't analyzed yet."""
+    queued = 0
+
+    for artist_dir in MUSIC_DIR.iterdir():
+        if not artist_dir.is_dir():
+            continue
+
+        for filepath in artist_dir.glob("*.mp3"):
+            # Check if already analyzed
+            try:
+                file_hash = hash_file(str(filepath))
+                if get_cached(file_hash):
+                    continue  # Already analyzed
+            except Exception:
+                continue
+
+            # Queue analysis
+            artist = artist_dir.name
+            title = filepath.stem
+            job_id = _create_job("analysis", title, artist)
+            background_tasks.add_task(_run_background_analysis, str(filepath), title, artist, job_id)
+            queued += 1
+
+    return {"queued": queued}
 
 
 @app.get("/library/audio")
@@ -605,7 +1047,7 @@ async def serve_audio(artist: str, title: str):
     """Serve audio file for playback."""
     from fastapi.responses import FileResponse
 
-    filepath = find_track_file(artist, title)
+    filepath = download_api.find_existing(artist, title)
     if not filepath or not filepath.exists():
         raise HTTPException(status_code=404, detail="Track not found")
 

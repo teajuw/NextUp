@@ -1,114 +1,167 @@
-import { useState } from 'react'
-import SpotifySearch from './components/SpotifySearch'
-import Library from './components/Library'
-import TrackCard from './components/TrackCard'
+import { useState, useEffect } from 'react'
+import TopBar from './components/TopBar'
+import LeftSidebar from './components/LeftSidebar'
+import ActivitySidebar from './components/ActivitySidebar'
+import SpotifyModal from './components/SpotifyModal'
+import MixTimeline from './components/MixTimeline'
 import './App.css'
 
 function App() {
-  const [selectedTrack, setSelectedTrack] = useState(null)
-  const [libraryRefresh, setLibraryRefresh] = useState(0)
-  const [analyzing, setAnalyzing] = useState(false)
-  const [analysis, setAnalysis] = useState(null)
+  // Sidebar state
+  const [leftCollapsed, setLeftCollapsed] = useState(false)
+  const [rightCollapsed, setRightCollapsed] = useState(false) // Activity sidebar starts expanded
+  const [spotifyModalOpen, setSpotifyModalOpen] = useState(false)
 
+  // Library refresh trigger - auto-refresh every 5s when activity might change
+  const [libraryRefresh, setLibraryRefresh] = useState(0)
+
+  // Auto-refresh library periodically to pick up newly analyzed tracks
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setLibraryRefresh(n => n + 1)
+    }, 5000)
+    return () => clearInterval(interval)
+  }, [])
+
+  // Timeline tracks
+  const [timelineTracks, setTimelineTracks] = useState([])
+
+  // Playback state (for future timeline playback)
+  const [isPlaying, setIsPlaying] = useState(false)
+  const [masterVolume, setMasterVolume] = useState(100)
+
+  // Handle track downloaded from Spotify
   const handleTrackDownloaded = () => {
-    // Trigger library refresh
     setLibraryRefresh((n) => n + 1)
   }
 
-  const handleSelectTrack = async (track) => {
-    setSelectedTrack(track)
-    setAnalysis(null)
-    setAnalyzing(true)
+  // Add track to timeline
+  const addTrackToTimeline = async (track) => {
+    // Generate unique ID
+    const trackId = `${track.artist}-${track.title}-${Date.now()}`
+
+    // Add track with loading state
+    const newTrack = {
+      id: trackId,
+      ...track,
+      analyzing: true,
+      analysis: null,
+      audioUrl: `/api/library/audio?artist=${encodeURIComponent(track.artist)}&title=${encodeURIComponent(track.title)}`,
+    }
+
+    setTimelineTracks((prev) => [...prev, newTrack])
 
     try {
-      // Create a File object from the filepath for the analyze endpoint
-      const res = await fetch(`/api/library/audio?artist=${encodeURIComponent(track.artist)}&title=${encodeURIComponent(track.title)}`)
-      const blob = await res.blob()
-      const file = new File([blob], `${track.title}.mp3`, { type: 'audio/mpeg' })
+      let analysisData = null
 
-      const formData = new FormData()
-      formData.append('file', file)
+      // If track is already analyzed, fetch cached analysis (fast path)
+      if (track.analyzed && track.filepath) {
+        const cachedRes = await fetch(`/api/library/analysis?filepath=${encodeURIComponent(track.filepath)}`)
+        if (cachedRes.ok) {
+          analysisData = await cachedRes.json()
+        }
+      }
 
-      const analysisRes = await fetch('/api/analyze', {
-        method: 'POST',
-        body: formData,
-      })
-      const analysisData = await analysisRes.json()
-      setAnalysis(analysisData)
+      // Fallback: upload and analyze (for non-cached tracks)
+      if (!analysisData) {
+        const res = await fetch(newTrack.audioUrl)
+        const blob = await res.blob()
+        const file = new File([blob], `${track.title}.mp3`, { type: 'audio/mpeg' })
+
+        const formData = new FormData()
+        formData.append('file', file)
+
+        const analysisRes = await fetch('/api/analyze', {
+          method: 'POST',
+          body: formData,
+        })
+        analysisData = await analysisRes.json()
+      }
+
+      // Update track with analysis
+      setTimelineTracks((prev) =>
+        prev.map((t) =>
+          t.id === trackId
+            ? { ...t, analyzing: false, analysis: analysisData }
+            : t
+        )
+      )
     } catch (err) {
       console.error('Analysis error:', err)
+      // Keep track but mark as failed
+      setTimelineTracks((prev) =>
+        prev.map((t) =>
+          t.id === trackId
+            ? { ...t, analyzing: false, error: true }
+            : t
+        )
+      )
     }
-    setAnalyzing(false)
   }
 
+  // Remove track from timeline
+  const removeTrackFromTimeline = (index) => {
+    setTimelineTracks((prev) => prev.filter((_, i) => i !== index))
+  }
+
+  // Handle add track button (opens sidebar if collapsed)
+  const handleAddTrackClick = () => {
+    if (leftCollapsed) {
+      setLeftCollapsed(false)
+    }
+  }
+
+  // Transport controls (placeholder for now)
+  const handlePlay = () => setIsPlaying(true)
+  const handlePause = () => setIsPlaying(false)
+  const handleStop = () => setIsPlaying(false)
+
   return (
-    <div className="min-h-screen bg-neutral-950 flex">
-      {/* Sidebar - Library */}
-      <aside className="w-64 border-r border-neutral-800 p-4 flex flex-col">
-        <div className="flex items-center gap-2 mb-6">
-          <span className="text-xl">🐀</span>
-          <h1 className="text-lg font-bold text-white">REMI</h1>
-        </div>
+    <div className="h-screen bg-neutral-950 flex flex-col overflow-hidden">
+      {/* Top Bar */}
+      <TopBar
+        isPlaying={isPlaying}
+        onPlay={handlePlay}
+        onPause={handlePause}
+        onStop={handleStop}
+        masterVolume={masterVolume}
+        onMasterVolumeChange={setMasterVolume}
+      />
 
-        <div className="text-xs text-neutral-500 uppercase tracking-wider mb-3">
-          Library
-        </div>
+      {/* Main layout */}
+      <div className="flex-1 flex overflow-hidden">
+        {/* Left Sidebar */}
+        <LeftSidebar
+          collapsed={leftCollapsed}
+          onToggle={() => setLeftCollapsed(!leftCollapsed)}
+          onImportClick={() => setSpotifyModalOpen(true)}
+          onAddTrack={addTrackToTimeline}
+          refreshTrigger={libraryRefresh}
+        />
 
-        <div className="flex-1 overflow-y-auto">
-          <Library
-            onSelectTrack={handleSelectTrack}
-            refreshTrigger={libraryRefresh}
+        {/* Main content - Timeline */}
+        <main className="flex-1 overflow-y-auto p-6 bg-neutral-950">
+          <MixTimeline
+            tracks={timelineTracks}
+            onRemoveTrack={removeTrackFromTimeline}
+            onAddTrack={handleAddTrackClick}
+            masterVolume={masterVolume}
           />
-        </div>
-      </aside>
+        </main>
 
-      {/* Main content */}
-      <main className="flex-1 p-6 overflow-y-auto">
-        {/* Search */}
-        <div className="mb-8">
-          <h2 className="text-sm text-neutral-500 uppercase tracking-wider mb-3">
-            Import from Spotify
-          </h2>
-          <SpotifySearch onTrackDownloaded={handleTrackDownloaded} />
-        </div>
+        {/* Right Sidebar - Activity Hub */}
+        <ActivitySidebar
+          collapsed={rightCollapsed}
+          onToggle={() => setRightCollapsed(!rightCollapsed)}
+        />
+      </div>
 
-        {/* Selected track */}
-        {selectedTrack && (
-          <div>
-            <h2 className="text-sm text-neutral-500 uppercase tracking-wider mb-3">
-              Selected Track
-            </h2>
-
-            {analyzing ? (
-              <div className="bg-neutral-900 border border-neutral-800 rounded-lg p-8 text-center">
-                <div className="w-8 h-8 border-2 border-green-500 border-t-transparent rounded-full animate-spin mx-auto mb-4" />
-                <p className="text-neutral-400">Analyzing {selectedTrack.title}...</p>
-                <p className="text-neutral-600 text-sm mt-2">This takes ~50s for new tracks</p>
-              </div>
-            ) : analysis ? (
-              <TrackCard
-                track={analysis}
-                audioUrl={`/api/library/audio?artist=${encodeURIComponent(selectedTrack.artist)}&title=${encodeURIComponent(selectedTrack.title)}`}
-              />
-            ) : (
-              <div className="bg-neutral-900 border border-neutral-800 rounded-lg p-4">
-                <div className="font-medium text-white">{selectedTrack.title}</div>
-                <div className="text-sm text-neutral-400">{selectedTrack.artist}</div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Empty state */}
-        {!selectedTrack && (
-          <div className="mt-16 text-center text-neutral-500">
-            <p className="text-lg mb-2">Search for tracks above</p>
-            <p className="text-sm">
-              or select a track from your library to analyze
-            </p>
-          </div>
-        )}
-      </main>
+      {/* Spotify Import Modal */}
+      <SpotifyModal
+        isOpen={spotifyModalOpen}
+        onClose={() => setSpotifyModalOpen(false)}
+        onTrackDownloaded={handleTrackDownloaded}
+      />
     </div>
   )
 }

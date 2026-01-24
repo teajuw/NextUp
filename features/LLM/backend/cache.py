@@ -16,13 +16,22 @@ def _get_conn() -> sqlite3.Connection:
 
 
 def init_db():
-    """Create the cache table if it doesn't exist."""
+    """Create the cache tables if they don't exist."""
     conn = _get_conn()
     conn.execute("""
         CREATE TABLE IF NOT EXISTS track_analysis (
             file_hash TEXT PRIMARY KEY,
             filename TEXT NOT NULL,
             analysis_json TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    # Track metadata from Spotify (cover art, etc.)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS track_metadata (
+            filepath TEXT PRIMARY KEY,
+            spotify_id TEXT,
+            cover_url TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
@@ -64,6 +73,67 @@ def store_cached(file_hash: str, filename: str, analysis: dict):
     )
     conn.commit()
     conn.close()
+
+
+def get_all_cached_hashes() -> set[str]:
+    """Get all file hashes that have been analyzed."""
+    conn = _get_conn()
+    rows = conn.execute("SELECT file_hash FROM track_analysis").fetchall()
+    conn.close()
+    return {row["file_hash"] for row in rows}
+
+
+def get_cached_by_hash(file_hash: str) -> Optional[dict]:
+    """Get cached analysis by file hash (returns summary info)."""
+    conn = _get_conn()
+    row = conn.execute(
+        "SELECT analysis_json FROM track_analysis WHERE file_hash = ?",
+        (file_hash,)
+    ).fetchone()
+    conn.close()
+
+    if row:
+        data = json.loads(row["analysis_json"])
+        # Return summary for library display
+        # Use allin1 BPM - essentia often doubles the tempo on slower tracks
+        bpm_data = data.get("bpm", {})
+        bpm = bpm_data.get("allin1") or bpm_data.get("essentia")
+        return {
+            "bpm": bpm,
+            "key": data.get("camelot"),
+            "genres": [g["label"] for g in data.get("genres", [])[:3]],
+        }
+    return None
+
+
+def store_track_metadata(filepath: str, spotify_id: str | None, cover_url: str | None):
+    """Store track metadata from Spotify."""
+    conn = _get_conn()
+    conn.execute(
+        """INSERT OR REPLACE INTO track_metadata (filepath, spotify_id, cover_url)
+           VALUES (?, ?, ?)""",
+        (filepath, spotify_id, cover_url)
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_track_metadata(filepath: str) -> Optional[dict]:
+    """Get track metadata by filepath."""
+    conn = _get_conn()
+    row = conn.execute(
+        "SELECT spotify_id, cover_url, created_at FROM track_metadata WHERE filepath = ?",
+        (filepath,)
+    ).fetchone()
+    conn.close()
+
+    if row:
+        return {
+            "spotify_id": row["spotify_id"],
+            "cover_url": row["cover_url"],
+            "added_at": row["created_at"],
+        }
+    return None
 
 
 # Initialize DB on import

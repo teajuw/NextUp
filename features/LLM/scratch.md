@@ -1,44 +1,41 @@
-# Scratch - lil chef
+# Scratch - REMI
 
 **Token limit: ~500 tokens. Prune oldest content when exceeded.**
 
 ---
 
 ## Current Focus
-Phase 2: Frontend & Import - React app with waveform visualization.
+**Phase 2A: Plan Tab (MVP)**
 
-## Phase 1 Complete
-Full analysis pipeline: ~49s per track
-- BPM/key (essentia)
-- Structure/beats (allin1)
-- Stems (demucs via allin1)
-- Genres (PANNs)
-- Vocal type per segment (PANNs SED)
-- Instruments on "other" stem (PANNs)
-- Stem energy + flags (RMS)
+Full plan: `~/.claude/plans/abundant-hatching-quiche.md`
 
-## Phase 2 Tasks
-- [ ] Vite + React + Tailwind setup
-- [ ] wavesurfer.js integration
-- [ ] Track upload
-- [ ] Call /analyze API
-- [ ] Track list view
-- [ ] Basic playback
+## Next Tasks
+1. Add tab navigation to App.jsx (Plan / Edit)
+2. Create PlanTab.jsx - two-track comparison layout
+3. Create TrackCard.jsx - cover, metadata, mini waveform, play buttons
+4. Create CompatibilityPanel.jsx - BPM, Key, Genre, Energy ratings
+5. Add POST /api/compare endpoint - LLM generates explanation
+6. Create RemiPanel.jsx - suggestions + preview buttons
 
-## Key Endpoints
+## Compatibility Thresholds
+- BPM: <5% Good, 5-10% Neutral, >10% Bad
+- Key: Same/+/-1 Good, +/-2 Neutral, else Bad
+- Genre: Same family Good, adjacent Neutral, opposite Bad
+- Energy: <20% Good, 20-50% Neutral, >50% Bad
+
+## Key Endpoints (Existing)
 ```
-POST /analyze   - Upload file, get TrackAnalysis
-GET /health     - Server status
+GET  /library/analysis?filepath=  - Get cached analysis
+GET  /library/audio              - Stream audio
 ```
 
-## Backend Running
-```bash
-cd backend
-source venv/bin/activate
-uvicorn main:app --reload
+## Key Endpoints (To Create)
+```
+POST /api/compare   - LLM explanation + suggestions
+POST /api/preview   - Render 15s clip
+POST /api/render    - Render full mix (Phase 2B)
 ```
 
-## Next Up
-- Create frontend/ directory
-- Initialize React project with Vite
-- Add wavesurfer.js for waveforms
+## Logo
+- `frontend/remi-logo.svg` - rat with waveform tail
+- TopBar updated with logo + "anyone can cook"

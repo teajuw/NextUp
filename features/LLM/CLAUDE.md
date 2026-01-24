@@ -1,4 +1,4 @@
-# CLAUDE.md - lil chef
+# CLAUDE.md - REMI (AI-Assisted Mix Editor)
 
 ## Git
 - **Branch:** `LLM`
@@ -6,64 +6,95 @@
 - **Merge to main:** When MVP is working
 
 ## What This Feature Does
-LLM-powered DJ that creates actual MP3 mixes from prompts. "Vibe coding for DJing."
+Editor-primary DJ mix tool with AI copilot. User manipulates waveforms directly, REMI (the rat) suggests and explains.
 
-The LLM ("lil chef") is a rat AI that does the real mixing work while the user takes credit - like Remy in Ratatouille. **Anyone can mix.**
+**"Anyone can cook."** - REMI is the rat doing the work under your hat, like Remy in Ratatouille.
 
-## Scope
-
-### Included (MVP)
-- Mix 2+ songs into single MP3 output
-- LLM decides WHERE to transition (using structure analysis)
-- LLM decides HOW to transition (blend, cut, etc.)
-- Interactive clarification (ask user about choices)
-- Preview clips before final render
-- BPM matching, key matching
-
-### Not Included (Later)
-- Web UI (CLI first)
-- 10+ song sets
-- Real-time playback
-- Auto-library scanning
-- Effects beyond basic crossfade
+## Current Phase
+**Phase 2A: Plan Tab (MVP)** - Two-track comparison with compatibility ratings and LLM suggestions.
 
 ## Key Files
-- `src/` - Source code
-- `tests/` - Tests
-- `MEMORY.md` - Plan + Progress + Status
-- `FSM.md` - Finite State Machine design (referenced by MEMORY.md)
-- `scratch.md` - Working memory
+
+### Documentation
+| File | Purpose |
+|------|---------|
+| `MEMORY.md` | Status, phases, progress log |
+| `scratch.md` | Working memory (keep under 500 tokens) |
+| `~/.claude/plans/abundant-hatching-quiche.md` | **Full implementation plan** |
+
+### Frontend
+| File | Purpose |
+|------|---------|
+| `frontend/src/App.jsx` | Main layout, tab navigation |
+| `frontend/src/components/TopBar.jsx` | Header with REMI logo |
+| `frontend/src/components/PlanTab.jsx` | Track comparison (to create) |
+| `frontend/src/components/EditTab.jsx` | Transition editor (to create) |
+| `frontend/remi-logo.svg` | REMI logo (rat with waveform tail) |
+
+### Backend
+| File | Purpose |
+|------|---------|
+| `backend/main.py` | FastAPI server, all endpoints |
+| `backend/analyzers/` | BPM, key, structure, tags, stem energy |
+| `backend/render.py` | Mix rendering (to create) |
+| `backend/cache.py` | SQLite caching |
 
 ## Commands
 ```bash
-# Analyze a track
-python -m lilchef analyze path/to/track.mp3
+# Start backend
+cd backend && source venv/bin/activate && uvicorn main:app --reload
 
-# Interactive mix session
-python -m lilchef mix
+# Start frontend
+cd frontend && npm run dev
 
-# Quick mix (no interaction)
-python -m lilchef mix --yolo "blend levels into sandstorm"
+# Access
+# Frontend: http://localhost:5173
+# Backend:  http://localhost:8000
+# API docs: http://localhost:8000/docs
 ```
 
-## Dependencies
-- **essentia** - BPM, key detection
-- **allin1** - Structure analysis (intro/verse/chorus/outro)
-- **pydub** - Audio manipulation (crossfade, concat)
-- **pyrubberband** - Time stretch, pitch shift
-- **anthropic** - Claude API for LLM
-- **click** - CLI
+## Existing API Endpoints
+```
+GET  /health              - System status
+GET  /library             - List all tracks
+GET  /library/analysis    - Get cached analysis by filepath
+GET  /library/audio       - Stream audio file
+POST /analyze             - Full track analysis
+GET  /import/search       - Spotify search
+POST /import/download/:id - Download from Spotify
+GET  /activity            - Download/analysis progress
+```
 
-## DJ Lingo (LLM vocabulary)
-Transition styles lil chef understands:
-- `blend` - smooth crossfade (default)
-- `cut` - hard switch, no overlap
-- `echo_out` - delay/reverb trail off
+## Endpoints to Create (Phase 2)
+```
+POST /api/compare         - LLM generates compatibility explanation
+POST /api/preview         - Render 15s transition preview
+POST /api/render          - Render full mix
+POST /api/timestretch     - Stretch track to target BPM
+```
+
+## Design Decisions
+- **Editor-centric** (not chat-centric) - better portfolio piece
+- **Proactive LLM** - direct API calls, no framework
+- **Fixed thresholds** - BPM: 5%/10%, Key: Camelot rules
+- **Two tabs** - Plan (compare) and Edit (transition)
+- **2-song MVP** - multi-track sets in Phase 4
+
+## Analysis Output Available
+- BPM (essentia + allin1)
+- Key + Camelot
+- Segments (intro/verse/chorus/drop/outro)
+- Beats + downbeats (for bar grid)
+- Genres, vocal types, instruments (PANNs)
+- Stem energy + flags (instrumental, breakdown, drop)
+- Separated stems (vocals, drums, bass, other)
+
+## Transition Styles (MVP)
+- `blend` - smooth crossfade
+- `cut` - hard switch
+
+## Transition Styles (Post-MVP)
 - `filter_sweep` - low-pass filter transition
+- `echo_out` - delay/reverb trail
 - `drop_swap` - switch exactly at the drop
-
-## Notes
-- All analysis results cached in SQLite
-- Songs from local folder OR upload
-- System prompt contains DJ fundamentals (~500 tokens)
-- See FSM.md for state machine design
+- `backspin` - vinyl backspin effect
