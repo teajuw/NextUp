@@ -1,88 +1,402 @@
-import Waveform from './Waveform'
+import { useState, useEffect, useRef } from 'react'
+import WaveSurfer from 'wavesurfer.js'
 
-export default function TrackCard({ track, audioUrl }) {
-  const { filename, duration, bpm, key, mode, camelot, structure, genres } = track
+export default function TrackCard({
+  track,
+  analysis,
+  isTrackB = false,
+  onPlay,
+  onPause,
+  onRemove,
+}) {
+  const containerRef = useRef(null)
+  const wavesurferRef = useRef(null)
+  const [isPlaying, setIsPlaying] = useState(false)
+  const [currentTime, setCurrentTime] = useState(0)
+  const [duration, setDuration] = useState(0)
+  const [loading, setLoading] = useState(true)
+  const [volume, setVolume] = useState(80)
+  const [showVolumeSlider, setShowVolumeSlider] = useState(false)
+
+  // Get colors from analysis or track object (extracted on backend) or use defaults
+  const colors = analysis?.colors || track?.colors || {}
+
+  // Use vibrant for background, calculate if we need light or dark text
+  const bgColor = colors.vibrant || '#525252'
+  const textColor = getContrastColor(bgColor)
+  const subtextColor = textColor === '#ffffff' ? 'rgba(255,255,255,0.7)' : 'rgba(0,0,0,0.6)'
+
+  // Accent for waveform progress
+  const accentColor = colors.dominant || '#22c55e'
+
+  const segments = analysis?.structure || []
+  const downbeats = analysis?.downbeats || []
+  const trackDuration = analysis?.duration || duration
+
+  // Build audio URL
+  const audioUrl = track?.filepath
+    ? `/api/library/audio?artist=${encodeURIComponent(track.artist)}&title=${encodeURIComponent(track.title)}`
+    : null
+
+  // Initialize WaveSurfer
+  useEffect(() => {
+    if (!containerRef.current || !audioUrl) return
+
+    setLoading(true)
+    let ws = null
+    let destroyed = false
+
+    const initWaveSurfer = async () => {
+      ws = WaveSurfer.create({
+        container: containerRef.current,
+        waveColor: 'rgba(255,255,255,0.3)',
+        progressColor: accentColor,
+        cursorColor: 'transparent', // We use our own scrub indicator
+        barWidth: 2,
+        barGap: 1,
+        barRadius: 2,
+        height: 60,
+        normalize: true,
+      })
+
+      ws.on('ready', () => {
+        if (destroyed) return
+        setDuration(ws.getDuration())
+        setLoading(false)
+        ws.setVolume(volume / 100)
+      })
+
+      ws.on('error', (err) => {
+        if (destroyed) return
+        if (!err.message?.includes('aborted')) {
+          console.error('WaveSurfer error:', err)
+        }
+        setLoading(false)
+      })
+
+      ws.on('audioprocess', () => {
+        if (destroyed) return
+        setCurrentTime(ws.getCurrentTime())
+      })
+
+      ws.on('seeking', () => {
+        if (destroyed) return
+        setCurrentTime(ws.getCurrentTime())
+      })
+
+      ws.on('play', () => {
+        if (destroyed) return
+        setIsPlaying(true)
+        onPlay?.()
+      })
+
+      ws.on('pause', () => {
+        if (destroyed) return
+        setIsPlaying(false)
+        onPause?.()
+      })
+
+      wavesurferRef.current = ws
+
+      try {
+        await ws.load(audioUrl)
+      } catch (err) {
+        if (!destroyed && !err.message?.includes('aborted')) {
+          console.error('Failed to load audio:', err)
+          setLoading(false)
+        }
+      }
+    }
+
+    initWaveSurfer()
+
+    return () => {
+      destroyed = true
+      if (ws) {
+        try {
+          ws.destroy()
+        } catch (e) {
+          // Ignore cleanup errors
+        }
+      }
+    }
+  }, [audioUrl])
+
+  // Update volume
+  useEffect(() => {
+    if (wavesurferRef.current) {
+      wavesurferRef.current.setVolume(volume / 100)
+    }
+  }, [volume])
+
+  const togglePlay = () => {
+    wavesurferRef.current?.playPause()
+  }
+
+  // Format time display
+  const formatTime = (seconds) => {
+    if (!seconds) return '0:00'
+    const mins = Math.floor(seconds / 60)
+    const secs = Math.floor(seconds % 60)
+    return `${mins}:${secs.toString().padStart(2, '0')}`
+  }
+
+  // Get BPM value
+  const getBpm = () => {
+    if (!analysis) return null
+    if (typeof analysis.bpm === 'object') {
+      return Math.round(analysis.bpm.allin1 || analysis.bpm.essentia)
+    }
+    return Math.round(analysis.bpm)
+  }
+
+  // Get key display
+  const getKey = () => {
+    if (!analysis) return null
+    return analysis.camelot || `${analysis.key} ${analysis.mode}`
+  }
+
+  // Get primary genre
+  const getGenre = () => {
+    if (!analysis?.genres?.[0]) return null
+    const genre = analysis.genres[0]
+    const label = typeof genre === 'string' ? genre : genre.label
+    return label?.replace(' music', '')
+  }
+
+  // Empty state - same size as filled card
+  if (!track) {
+    return (
+      <div className="flex-1 rounded-lg border border-neutral-700/50 border-dashed bg-neutral-800/30 flex items-center justify-center">
+        <span className="text-neutral-600 text-sm">Add a track from the library</span>
+      </div>
+    )
+  }
 
   return (
-    <div className="bg-neutral-900 border border-neutral-800 rounded-lg p-4">
-      {/* Header */}
-      <div className="flex items-start justify-between mb-4">
-        <div>
-          <h3 className="text-lg font-medium text-white truncate max-w-md">
-            {filename}
-          </h3>
-          <div className="flex items-center gap-3 mt-1 text-sm text-neutral-400">
-            <span>{formatDuration(duration)}</span>
-            <span className="text-neutral-600">|</span>
-            <span className="font-mono">{bpm.allin1} BPM</span>
-            <span className="text-neutral-600">|</span>
-            <span className="font-mono">
-              {key} {mode} ({camelot})
-            </span>
+    <div
+      className="flex-1 rounded-lg overflow-hidden transition-colors flex flex-col"
+      style={{ backgroundColor: bgColor }}
+    >
+      {/* Header: Metadata + Controls */}
+      <div className="p-3 flex items-start justify-between">
+        {/* Left: Cover + Info */}
+        <div className="flex gap-3 flex-1 min-w-0">
+          {/* Album Cover */}
+          {track?.cover_url && (
+            <img
+              src={track.cover_url}
+              alt=""
+              className="w-14 h-14 rounded object-cover flex-shrink-0 shadow-lg"
+              crossOrigin="anonymous"
+            />
+          )}
+
+          {/* Track Info */}
+          <div className="flex flex-col justify-center min-w-0 flex-1">
+            <div className="font-medium text-sm truncate" style={{ color: textColor }}>
+              {track?.title || 'Unknown Track'}
+            </div>
+            <div className="text-xs truncate" style={{ color: subtextColor }}>
+              {track?.artist || '—'}
+            </div>
+
+            {/* Stats Row */}
+            {analysis && (
+              <div className="flex items-center gap-2 mt-1.5 text-xs flex-wrap" style={{ color: subtextColor }}>
+                <span className="font-mono">
+                  {getBpm()} BPM
+                </span>
+                <span style={{ opacity: 0.5 }}>·</span>
+                <span className="font-mono">
+                  {getKey()}
+                </span>
+                {getGenre() && (
+                  <>
+                    <span style={{ opacity: 0.5 }}>·</span>
+                    <span>{getGenre()}</span>
+                  </>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
-        {/* Genres */}
-        {genres && genres.length > 0 && (
-          <div className="flex gap-1 flex-wrap justify-end max-w-xs">
-            {genres.slice(0, 3).map((genre, i) => (
-              <span
-                key={i}
-                className="px-2 py-0.5 bg-neutral-800 text-neutral-300 text-xs rounded"
+        {/* Right: Playback Controls */}
+        <div className="flex items-center gap-1 flex-shrink-0 ml-2">
+          {/* Play/Pause Button */}
+          <button
+            onClick={togglePlay}
+            className="w-8 h-8 rounded-md flex items-center justify-center transition-all hover:scale-105"
+            style={{
+              backgroundColor: 'rgba(0,0,0,0.3)',
+              color: textColor
+            }}
+            title={isPlaying ? 'Pause' : 'Play'}
+          >
+            {isPlaying ? (
+              <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
+                <rect x="6" y="4" width="4" height="16" />
+                <rect x="14" y="4" width="4" height="16" />
+              </svg>
+            ) : (
+              <svg className="w-4 h-4 ml-0.5" fill="currentColor" viewBox="0 0 24 24">
+                <path d="M8 5v14l11-7z" />
+              </svg>
+            )}
+          </button>
+
+          {/* Volume Control */}
+          <div className="relative">
+            <button
+              onClick={() => setShowVolumeSlider(!showVolumeSlider)}
+              className="w-8 h-8 rounded-md flex items-center justify-center transition-colors"
+              style={{
+                backgroundColor: 'rgba(0,0,0,0.2)',
+                color: subtextColor
+              }}
+              title="Volume"
+            >
+              <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
+                {volume === 0 ? (
+                  <path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"/>
+                ) : volume < 50 ? (
+                  <path d="M18.5 12c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM5 9v6h4l5 5V4L9 9H5z"/>
+                ) : (
+                  <path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/>
+                )}
+              </svg>
+            </button>
+
+            {/* Volume Slider Popup */}
+            {showVolumeSlider && (
+              <div
+                className="absolute top-full right-0 mt-1 p-2 bg-neutral-800 rounded-lg border border-neutral-700 shadow-lg z-10"
+                onMouseLeave={() => setShowVolumeSlider(false)}
               >
-                {genre.label.replace(' music', '')}
-              </span>
-            ))}
+                <input
+                  type="range"
+                  min="0"
+                  max="100"
+                  value={volume}
+                  onChange={(e) => setVolume(Number(e.target.value))}
+                  className="w-20 h-1 accent-neutral-400"
+                />
+              </div>
+            )}
           </div>
-        )}
+
+          {/* Remove Button */}
+          {onRemove && (
+            <button
+              onClick={onRemove}
+              className="w-8 h-8 rounded-md flex items-center justify-center transition-colors hover:bg-red-500/30"
+              style={{
+                backgroundColor: 'rgba(0,0,0,0.2)',
+                color: subtextColor
+              }}
+              title="Remove track"
+            >
+              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+              </svg>
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* Waveform */}
-      <Waveform audioUrl={audioUrl} segments={structure} />
+      {/* Waveform Area - takes bottom portion of card */}
+      <div className="px-3 pb-3 flex-1 flex flex-col">
+        {/* Combined waveform + bars + segments - unified block with scrub indicator */}
+        <div className="relative flex-1 flex flex-col rounded overflow-hidden">
+          {/* Scrub position indicator - spans all bars */}
+          {duration > 0 && (
+            <div
+              className="absolute top-0 bottom-0 w-0.5 bg-white z-20 pointer-events-none"
+              style={{ left: `${(currentTime / duration) * 100}%` }}
+            />
+          )}
 
-      {/* Segment summary */}
-      <div className="mt-4 pt-4 border-t border-neutral-800">
-        <div className="flex flex-wrap gap-2">
-          {getSegmentSummary(structure).map(({ label, count }) => (
-            <span
-              key={label}
-              className="px-2 py-1 text-xs rounded"
-              style={{ backgroundColor: getSegmentColor(label) + '40' }}
-            >
-              {label} x{count}
-            </span>
-          ))}
+          {/* Bar lines - TOP */}
+          <div className="relative h-4 bg-black/30 border-b border-white/10">
+            {trackDuration > 0 && downbeats.map((time, i) => (
+              <div
+                key={`db-${i}`}
+                className="absolute top-0 bottom-0 w-px bg-white/25"
+                style={{ left: `${(time / trackDuration) * 100}%` }}
+              />
+            ))}
+          </div>
+
+          {/* Waveform container - MIDDLE (expanded) */}
+          <div className="bg-black/20 relative flex-1 flex items-center">
+            {/* Loading state */}
+            {loading && (
+              <div className="absolute inset-0 flex items-center justify-center bg-black/30 z-10">
+                <div className="w-5 h-5 border-2 border-white/50 border-t-transparent rounded-full animate-spin" />
+              </div>
+            )}
+
+            {/* WaveSurfer container */}
+            <div ref={containerRef} className="w-full" />
+          </div>
+
+          {/* Segment labels - BOTTOM */}
+          {segments.length > 0 && duration > 0 && (
+            <div className="relative h-5 flex bg-black/30 border-t border-white/10">
+              {segments.map((seg, i) => {
+                const nextSeg = segments[i + 1]
+                const sameAsNext = nextSeg && seg.label === nextSeg.label
+                return (
+                  <div
+                    key={i}
+                    className="h-full flex items-center justify-center text-[9px] uppercase tracking-wider"
+                    style={{
+                      width: `${((seg.end - seg.start) / duration) * 100}%`,
+                      color: textColor,
+                      opacity: 0.8,
+                      borderRight: i < segments.length - 1
+                        ? sameAsNext
+                          ? '1px solid rgba(0,0,0,0.3)'
+                          : '2px solid rgba(255,255,255,0.3)'
+                        : 'none',
+                    }}
+                  >
+                    <span className="truncate px-1">{seg.label}</span>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Time display */}
+        <div className="flex justify-between text-[10px] mt-2 px-0.5" style={{ color: subtextColor }}>
+          <span className="font-mono">{formatTime(currentTime)}</span>
+          <span className="font-mono">{formatTime(duration || analysis?.duration || track?.duration)}</span>
         </div>
       </div>
     </div>
   )
 }
 
-function formatDuration(seconds) {
-  const mins = Math.floor(seconds / 60)
-  const secs = Math.floor(seconds % 60)
-  return `${mins}:${secs.toString().padStart(2, '0')}`
-}
-
-function getSegmentSummary(segments) {
-  const counts = {}
-  segments.forEach((s) => {
-    counts[s.label] = (counts[s.label] || 0) + 1
-  })
-  return Object.entries(counts).map(([label, count]) => ({ label, count }))
-}
-
-function getSegmentColor(label) {
-  const colors = {
-    intro: '#3b82f6',
-    verse: '#8b5cf6',
-    chorus: '#ec4899',
-    drop: '#ef4444',
-    bridge: '#f59e0b',
-    outro: '#6366f1',
-    inst: '#14b8a6',
-    break: '#64748b',
-    end: '#374151',
+// Calculate contrasting text color based on background luminance
+function getContrastColor(hexColor) {
+  // Handle rgb() format
+  if (hexColor.startsWith('rgb')) {
+    const match = hexColor.match(/\d+/g)
+    if (match) {
+      const [r, g, b] = match.map(Number)
+      const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255
+      return luminance > 0.5 ? '#000000' : '#ffffff'
+    }
   }
-  return colors[label] || '#4b5563'
+
+  // Handle hex format
+  const hex = hexColor.replace('#', '')
+  const r = parseInt(hex.substr(0, 2), 16)
+  const g = parseInt(hex.substr(2, 2), 16)
+  const b = parseInt(hex.substr(4, 2), 16)
+  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255
+  return luminance > 0.5 ? '#000000' : '#ffffff'
 }

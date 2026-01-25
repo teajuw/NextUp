@@ -35,6 +35,7 @@ from typing import Literal
 from analyzers.bpm import detect_bpm
 from analyzers.key import detect_key
 from cache import hash_file, get_cached, store_cached, get_all_cached_hashes, get_cached_by_hash, store_track_metadata, get_track_metadata
+from colors import extract_colors_from_url
 
 # Lazy imports for heavy GPU dependencies (allin1/natten, PANNs)
 # These are loaded on first use to allow server to start even with CUDA issues
@@ -864,8 +865,14 @@ async def download_track(spotify_id: str, background_tasks: BackgroundTasks, you
         )
 
         if filepath:
-            # Store Spotify metadata (cover art URL)
-            store_track_metadata(str(filepath), spotify_id, track.get('cover_url'))
+            # Extract colors from cover art
+            cover_url = track.get('cover_url')
+            colors = None
+            if cover_url:
+                colors = extract_colors_from_url(cover_url)
+
+            # Store Spotify metadata (cover art URL + colors)
+            store_track_metadata(str(filepath), spotify_id, cover_url, colors)
 
             # Transition same job from download -> analysis (one line per song)
             _update_job(download_job_id, type="analysis", progress=0, stage="Queued for analysis...")
@@ -936,6 +943,7 @@ async def list_library(ready_only: bool = False):
                 "size_mb": round(filepath.stat().st_size / (1024 * 1024), 2),
                 "analyzed": analyzed,
                 "cover_url": track_meta.get("cover_url") if track_meta else None,
+                "colors": track_meta.get("colors") if track_meta else None,
                 "spotify_id": track_meta.get("spotify_id") if track_meta else None,
                 "added_at": track_meta.get("added_at") if track_meta else None,
             }
@@ -990,7 +998,50 @@ async def backfill_covers():
                 tracks = spotify_api.search_tracks(query, limit=1)
                 if tracks and tracks[0].get('cover_url'):
                     track = tracks[0]
-                    store_track_metadata(str(filepath), track['spotify_id'], track['cover_url'])
+                    cover_url = track['cover_url']
+                    colors = extract_colors_from_url(cover_url)
+                    store_track_metadata(str(filepath), track['spotify_id'], cover_url, colors)
+                    updated += 1
+            except Exception:
+                errors += 1
+                continue
+
+    return {"updated": updated, "errors": errors}
+
+
+@app.post("/library/backfill-colors")
+async def backfill_colors():
+    """
+    Extract colors for tracks that have cover URLs but no colors.
+    Run this once to populate colors for existing library.
+    """
+    updated = 0
+    errors = 0
+
+    for artist_dir in MUSIC_DIR.iterdir():
+        if not artist_dir.is_dir():
+            continue
+
+        for filepath in artist_dir.glob("*.mp3"):
+            track_meta = get_track_metadata(str(filepath))
+
+            # Skip if no cover URL or already has colors
+            if not track_meta or not track_meta.get("cover_url"):
+                continue
+            if track_meta.get("colors"):
+                continue
+
+            # Extract colors
+            try:
+                cover_url = track_meta["cover_url"]
+                colors = extract_colors_from_url(cover_url)
+                if colors:
+                    store_track_metadata(
+                        str(filepath),
+                        track_meta.get("spotify_id"),
+                        cover_url,
+                        colors
+                    )
                     updated += 1
             except Exception:
                 errors += 1
@@ -1006,6 +1057,10 @@ async def get_cached_analysis(filepath: str):
         file_hash = hash_file(filepath)
         cached = get_cached(file_hash)
         if cached:
+            # Include colors from track metadata
+            track_meta = get_track_metadata(filepath)
+            if track_meta and track_meta.get("colors"):
+                cached["colors"] = track_meta["colors"]
             return cached
         raise HTTPException(status_code=404, detail="Analysis not cached")
     except FileNotFoundError:

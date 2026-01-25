@@ -32,6 +32,7 @@ def init_db():
             filepath TEXT PRIMARY KEY,
             spotify_id TEXT,
             cover_url TEXT,
+            colors_json TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
@@ -106,13 +107,19 @@ def get_cached_by_hash(file_hash: str) -> Optional[dict]:
     return None
 
 
-def store_track_metadata(filepath: str, spotify_id: str | None, cover_url: str | None):
+def store_track_metadata(
+    filepath: str,
+    spotify_id: str | None,
+    cover_url: str | None,
+    colors: dict | None = None
+):
     """Store track metadata from Spotify."""
     conn = _get_conn()
+    colors_json = json.dumps(colors) if colors else None
     conn.execute(
-        """INSERT OR REPLACE INTO track_metadata (filepath, spotify_id, cover_url)
-           VALUES (?, ?, ?)""",
-        (filepath, spotify_id, cover_url)
+        """INSERT OR REPLACE INTO track_metadata (filepath, spotify_id, cover_url, colors_json)
+           VALUES (?, ?, ?, ?)""",
+        (filepath, spotify_id, cover_url, colors_json)
     )
     conn.commit()
     conn.close()
@@ -122,19 +129,34 @@ def get_track_metadata(filepath: str) -> Optional[dict]:
     """Get track metadata by filepath."""
     conn = _get_conn()
     row = conn.execute(
-        "SELECT spotify_id, cover_url, created_at FROM track_metadata WHERE filepath = ?",
+        "SELECT spotify_id, cover_url, colors_json, created_at FROM track_metadata WHERE filepath = ?",
         (filepath,)
     ).fetchone()
     conn.close()
 
     if row:
+        colors = json.loads(row["colors_json"]) if row["colors_json"] else None
         return {
             "spotify_id": row["spotify_id"],
             "cover_url": row["cover_url"],
+            "colors": colors,
             "added_at": row["created_at"],
         }
     return None
 
 
-# Initialize DB on import
+def _migrate_db():
+    """Run database migrations for schema changes."""
+    conn = _get_conn()
+    # Check if colors_json column exists
+    cursor = conn.execute("PRAGMA table_info(track_metadata)")
+    columns = [row[1] for row in cursor.fetchall()]
+    if "colors_json" not in columns:
+        conn.execute("ALTER TABLE track_metadata ADD COLUMN colors_json TEXT")
+        conn.commit()
+    conn.close()
+
+
+# Initialize and migrate DB on import
 init_db()
+_migrate_db()

@@ -1,19 +1,29 @@
 import { useState, useEffect } from 'react'
 import TopBar from './components/TopBar'
 import LeftSidebar from './components/LeftSidebar'
-import ActivitySidebar from './components/ActivitySidebar'
+import RemiSidebar from './components/RemiSidebar'
 import SpotifyModal from './components/SpotifyModal'
+import PlanTab from './components/PlanTab'
 import MixTimeline from './components/MixTimeline'
 import './App.css'
 
 function App() {
+  // Tab state - 'plan' or 'edit'
+  const [activeTab, setActiveTab] = useState('plan')
+
   // Sidebar state
   const [leftCollapsed, setLeftCollapsed] = useState(false)
-  const [rightCollapsed, setRightCollapsed] = useState(false) // Activity sidebar starts expanded
+  const [remiCollapsed, setRemiCollapsed] = useState(false)
   const [spotifyModalOpen, setSpotifyModalOpen] = useState(false)
 
   // Library refresh trigger - auto-refresh every 5s when activity might change
   const [libraryRefresh, setLibraryRefresh] = useState(0)
+
+  // Plan tab state - two tracks to compare
+  const [planTrackA, setPlanTrackA] = useState(null)
+  const [planTrackB, setPlanTrackB] = useState(null)
+  const [analysisA, setAnalysisA] = useState(null)
+  const [analysisB, setAnalysisB] = useState(null)
 
   // Auto-refresh library periodically to pick up newly analyzed tracks
   useEffect(() => {
@@ -23,11 +33,10 @@ function App() {
     return () => clearInterval(interval)
   }, [])
 
-  // Timeline tracks
+  // Timeline tracks (for Edit tab)
   const [timelineTracks, setTimelineTracks] = useState([])
 
-  // Playback state (for future timeline playback)
-  const [isPlaying, setIsPlaying] = useState(false)
+  // Playback state
   const [masterVolume, setMasterVolume] = useState(100)
 
   // Handle track downloaded from Spotify
@@ -35,12 +44,73 @@ function App() {
     setLibraryRefresh((n) => n + 1)
   }
 
-  // Add track to timeline
+  // Add track to plan (for comparison)
+  const addTrackToPlan = async (track) => {
+    // Fetch analysis for the track
+    let analysisData = null
+    if (track.analyzed && track.filepath) {
+      try {
+        const res = await fetch(`/api/library/analysis?filepath=${encodeURIComponent(track.filepath)}`)
+        if (res.ok) {
+          analysisData = await res.json()
+        }
+      } catch (err) {
+        console.error('Failed to fetch analysis:', err)
+      }
+    }
+
+    // Add to first empty slot
+    if (!planTrackA) {
+      setPlanTrackA(track)
+      setAnalysisA(analysisData)
+    } else if (!planTrackB) {
+      setPlanTrackB(track)
+      setAnalysisB(analysisData)
+    } else {
+      // Both slots full - replace B
+      setPlanTrackB(track)
+      setAnalysisB(analysisData)
+    }
+  }
+
+  // Swap tracks A and B
+  const handleSwap = () => {
+    const tempTrack = planTrackA
+    const tempAnalysis = analysisA
+    setPlanTrackA(planTrackB)
+    setAnalysisA(analysisB)
+    setPlanTrackB(tempTrack)
+    setAnalysisB(tempAnalysis)
+  }
+
+  // Remove track A
+  const handleRemoveA = () => {
+    setPlanTrackA(null)
+    setAnalysisA(null)
+  }
+
+  // Remove track B
+  const handleRemoveB = () => {
+    setPlanTrackB(null)
+    setAnalysisB(null)
+  }
+
+  // Go to edit transition
+  const handleEditTransition = () => {
+    // Add both tracks to timeline and switch to edit tab
+    if (planTrackA && planTrackB) {
+      setTimelineTracks([
+        { ...planTrackA, analysis: analysisA, id: `${planTrackA.artist}-${planTrackA.title}-A` },
+        { ...planTrackB, analysis: analysisB, id: `${planTrackB.artist}-${planTrackB.title}-B` }
+      ])
+      setActiveTab('edit')
+    }
+  }
+
+  // Add track to timeline (legacy, for edit tab)
   const addTrackToTimeline = async (track) => {
-    // Generate unique ID
     const trackId = `${track.artist}-${track.title}-${Date.now()}`
 
-    // Add track with loading state
     const newTrack = {
       id: trackId,
       ...track,
@@ -53,8 +123,6 @@ function App() {
 
     try {
       let analysisData = null
-
-      // If track is already analyzed, fetch cached analysis (fast path)
       if (track.analyzed && track.filepath) {
         const cachedRes = await fetch(`/api/library/analysis?filepath=${encodeURIComponent(track.filepath)}`)
         if (cachedRes.ok) {
@@ -62,39 +130,23 @@ function App() {
         }
       }
 
-      // Fallback: upload and analyze (for non-cached tracks)
       if (!analysisData) {
         const res = await fetch(newTrack.audioUrl)
         const blob = await res.blob()
         const file = new File([blob], `${track.title}.mp3`, { type: 'audio/mpeg' })
-
         const formData = new FormData()
         formData.append('file', file)
-
-        const analysisRes = await fetch('/api/analyze', {
-          method: 'POST',
-          body: formData,
-        })
+        const analysisRes = await fetch('/api/analyze', { method: 'POST', body: formData })
         analysisData = await analysisRes.json()
       }
 
-      // Update track with analysis
       setTimelineTracks((prev) =>
-        prev.map((t) =>
-          t.id === trackId
-            ? { ...t, analyzing: false, analysis: analysisData }
-            : t
-        )
+        prev.map((t) => t.id === trackId ? { ...t, analyzing: false, analysis: analysisData } : t)
       )
     } catch (err) {
       console.error('Analysis error:', err)
-      // Keep track but mark as failed
       setTimelineTracks((prev) =>
-        prev.map((t) =>
-          t.id === trackId
-            ? { ...t, analyzing: false, error: true }
-            : t
-        )
+        prev.map((t) => t.id === trackId ? { ...t, analyzing: false, error: true } : t)
       )
     }
   }
@@ -104,6 +156,15 @@ function App() {
     setTimelineTracks((prev) => prev.filter((_, i) => i !== index))
   }
 
+  // Handle add track based on current tab
+  const handleAddTrack = (track) => {
+    if (activeTab === 'plan') {
+      addTrackToPlan(track)
+    } else {
+      addTrackToTimeline(track)
+    }
+  }
+
   // Handle add track button (opens sidebar if collapsed)
   const handleAddTrackClick = () => {
     if (leftCollapsed) {
@@ -111,48 +172,53 @@ function App() {
     }
   }
 
-  // Transport controls (placeholder for now)
-  const handlePlay = () => setIsPlaying(true)
-  const handlePause = () => setIsPlaying(false)
-  const handleStop = () => setIsPlaying(false)
-
   return (
     <div className="h-screen bg-neutral-950 flex flex-col overflow-hidden">
       {/* Top Bar */}
       <TopBar
-        isPlaying={isPlaying}
-        onPlay={handlePlay}
-        onPause={handlePause}
-        onStop={handleStop}
-        masterVolume={masterVolume}
-        onMasterVolumeChange={setMasterVolume}
+        activeTab={activeTab}
+        onTabChange={setActiveTab}
       />
 
       {/* Main layout */}
       <div className="flex-1 flex overflow-hidden">
-        {/* Left Sidebar */}
+        {/* Left Sidebar - Library */}
         <LeftSidebar
           collapsed={leftCollapsed}
           onToggle={() => setLeftCollapsed(!leftCollapsed)}
           onImportClick={() => setSpotifyModalOpen(true)}
-          onAddTrack={addTrackToTimeline}
+          onAddTrack={handleAddTrack}
           refreshTrigger={libraryRefresh}
+          addButtonLabel={activeTab === 'plan' ? 'Add to Plan' : 'Add to Timeline'}
         />
 
-        {/* Main content - Timeline */}
-        <main className="flex-1 overflow-y-auto p-6 bg-neutral-950">
-          <MixTimeline
-            tracks={timelineTracks}
-            onRemoveTrack={removeTrackFromTimeline}
-            onAddTrack={handleAddTrackClick}
-            masterVolume={masterVolume}
-          />
+        {/* Main content - Tab-based */}
+        <main className="flex-1 overflow-y-auto p-4 bg-neutral-950">
+          {activeTab === 'plan' ? (
+            <PlanTab
+              trackA={planTrackA}
+              trackB={planTrackB}
+              analysisA={analysisA}
+              analysisB={analysisB}
+              onSwap={handleSwap}
+              onEditTransition={handleEditTransition}
+              onRemoveA={handleRemoveA}
+              onRemoveB={handleRemoveB}
+            />
+          ) : (
+            <MixTimeline
+              tracks={timelineTracks}
+              onRemoveTrack={removeTrackFromTimeline}
+              onAddTrack={handleAddTrackClick}
+              masterVolume={masterVolume}
+            />
+          )}
         </main>
 
-        {/* Right Sidebar - Activity Hub */}
-        <ActivitySidebar
-          collapsed={rightCollapsed}
-          onToggle={() => setRightCollapsed(!rightCollapsed)}
+        {/* Right Sidebar - REMI */}
+        <RemiSidebar
+          collapsed={remiCollapsed}
+          onToggle={() => setRemiCollapsed(!remiCollapsed)}
         />
       </div>
 
