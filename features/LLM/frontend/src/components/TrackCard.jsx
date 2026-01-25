@@ -330,7 +330,7 @@ export default function TrackCard({
             {trackDuration > 0 && downbeats.map((time, i) => (
               <div
                 key={`db-${i}`}
-                className="absolute top-0 bottom-0 w-px bg-white/25"
+                className="absolute top-0 bottom-0 w-0.5 bg-white/25"
                 style={{ left: `${(time / trackDuration) * 100}%` }}
               />
             ))}
