@@ -38,6 +38,14 @@ export default function TrackCard({
     ? `/api/library/audio?artist=${encodeURIComponent(track.artist)}&title=${encodeURIComponent(track.title)}`
     : null
 
+  // Reset state when track changes
+  useEffect(() => {
+    setIsPlaying(false)
+    setCurrentTime(0)
+    setDuration(0)
+    setLoading(true)
+  }, [audioUrl])
+
   // Initialize WaveSurfer
   useEffect(() => {
     if (!containerRef.current || !audioUrl) return
