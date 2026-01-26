@@ -8,6 +8,7 @@ export default function TrackCard({
   onPlay,
   onPause,
   onRemove,
+  onTrackClick,
 }) {
   const containerRef = useRef(null)
   const wavesurferRef = useRef(null)
@@ -17,6 +18,8 @@ export default function TrackCard({
   const [loading, setLoading] = useState(true)
   const [volume, setVolume] = useState(80)
   const [showVolumeSlider, setShowVolumeSlider] = useState(false)
+  const [hoverInfo, setHoverInfo] = useState(null) // { type, time, clientX, clientY, label }
+  const [hasPlayed, setHasPlayed] = useState(false)
 
   // Get colors from analysis or track object (extracted on backend) or use defaults
   const colors = analysis?.colors || track?.colors || {}
@@ -44,6 +47,7 @@ export default function TrackCard({
     setCurrentTime(0)
     setDuration(0)
     setLoading(true)
+    setHasPlayed(false)
   }, [audioUrl])
 
   // Initialize WaveSurfer
@@ -63,7 +67,7 @@ export default function TrackCard({
         barWidth: 2,
         barGap: 1,
         barRadius: 2,
-        height: 60,
+        height: 80,
         normalize: true,
       })
 
@@ -164,6 +168,16 @@ export default function TrackCard({
     return analysis.camelot || `${analysis.key} ${analysis.mode}`
   }
 
+  // Get average energy (0-100 scale)
+  const getEnergy = () => {
+    if (!analysis?.stem_energy) return null
+    const energies = Object.values(analysis.stem_energy)
+      .flatMap(stem => Object.values(stem))
+    if (energies.length === 0) return null
+    const avg = energies.reduce((a, b) => a + b, 0) / energies.length
+    return Math.round(avg * 100)
+  }
+
   // Get primary genre
   const getGenre = () => {
     if (!analysis?.genres?.[0]) return null
@@ -195,8 +209,10 @@ export default function TrackCard({
             <img
               src={track.cover_url}
               alt=""
-              className="w-14 h-14 rounded object-cover flex-shrink-0 shadow-lg"
+              className="w-14 h-14 rounded object-cover flex-shrink-0 shadow-lg cursor-pointer hover:ring-2 hover:ring-white/30 transition-all"
               crossOrigin="anonymous"
+              onClick={() => onTrackClick?.({ ...track, analysis })}
+              title="Click for details"
             />
           )}
 
@@ -219,6 +235,12 @@ export default function TrackCard({
                 <span className="font-mono">
                   {getKey()}
                 </span>
+                {getEnergy() !== null && (
+                  <>
+                    <span style={{ opacity: 0.5 }}>·</span>
+                    <span className="font-mono">{getEnergy()}%</span>
+                  </>
+                )}
                 {getGenre() && (
                   <>
                     <span style={{ opacity: 0.5 }}>·</span>
@@ -232,9 +254,17 @@ export default function TrackCard({
 
         {/* Right: Playback Controls */}
         <div className="flex items-center gap-1 flex-shrink-0 ml-2">
+          {/* Current Time / Duration */}
+          <span className="text-[11px] font-mono text-right mr-1" style={{ color: subtextColor }}>
+            {formatTime(currentTime)} / {formatTime(duration || analysis?.duration || 0)}
+          </span>
+
           {/* Play/Pause Button */}
           <button
-            onClick={togglePlay}
+            onClick={() => {
+              togglePlay()
+              if (!hasPlayed) setHasPlayed(true)
+            }}
             className="w-8 h-8 rounded-md flex items-center justify-center transition-all hover:scale-105"
             style={{
               backgroundColor: 'rgba(0,0,0,0.3)',
@@ -315,8 +345,28 @@ export default function TrackCard({
 
       {/* Waveform Area - takes bottom portion of card */}
       <div className="px-3 pb-3 flex-1 flex flex-col">
+        {/* Floating tooltip - fixed position, follows mouse */}
+        {hoverInfo && (
+          <div
+            className="fixed z-50 pointer-events-none"
+            style={{
+              left: hoverInfo.clientX + 12,
+              top: hoverInfo.clientY - 28,
+            }}
+          >
+            <div className="px-1.5 py-0.5 bg-black/90 rounded text-[10px] font-mono text-white shadow-lg whitespace-nowrap">
+              {hoverInfo.type === 'waveform' && formatTime(hoverInfo.time)}
+              {hoverInfo.type === 'bar' && hoverInfo.label}
+              {hoverInfo.type === 'section' && hoverInfo.label}
+            </div>
+          </div>
+        )}
+
         {/* Combined waveform + bars + segments - unified block with scrub indicator */}
-        <div className="relative flex-1 flex flex-col rounded overflow-hidden">
+        <div
+          className="relative flex-1 flex flex-col rounded overflow-hidden"
+          onMouseLeave={() => setHoverInfo(null)}
+        >
           {/* Scrub position indicator - spans all bars */}
           {duration > 0 && (
             <div
@@ -325,19 +375,98 @@ export default function TrackCard({
             />
           )}
 
-          {/* Bar lines - TOP */}
-          <div className="relative h-4 bg-black/30 border-b border-white/10">
-            {trackDuration > 0 && downbeats.map((time, i) => (
-              <div
-                key={`db-${i}`}
-                className="absolute top-0 bottom-0 w-0.5 bg-white/25"
-                style={{ left: `${(time / trackDuration) * 100}%` }}
-              />
-            ))}
+          {/* Bar lines - TOP (clickable for scrubbing) */}
+          <div
+            className="relative h-4 bg-black/30 border-b border-white/10 cursor-pointer"
+            onClick={(e) => {
+              if (!wavesurferRef.current || !trackDuration) return
+              const rect = e.currentTarget.getBoundingClientRect()
+              const percent = (e.clientX - rect.left) / rect.width
+              wavesurferRef.current.seekTo(percent)
+            }}
+          >
+            {trackDuration > 0 && downbeats.map((time, i) => {
+              const isPhrase8 = i % 8 === 0
+              const isPhrase4 = i % 4 === 0 && !isPhrase8
+              const isPhraseMarker = isPhrase8 || isPhrase4
+
+              // All same color - differentiated by height only
+              const barColor = 'bg-white/30'
+              // 8th = full, 4th = half (top-aligned), regular = quarter (top-aligned)
+              const height = isPhrase8 ? 'h-full' : isPhrase4 ? 'h-1/2' : 'h-1/4'
+
+              // Calculate phrase number (8-bar phrases)
+              const phraseNum = Math.floor(i / 8) + 1
+
+              // Phrase markers (4th/8th) are interactive
+              if (isPhraseMarker) {
+                // 8-bar = start of phrase, 4-bar (not 8) = mid phrase
+                const label = isPhrase8
+                  ? `Phrase ${phraseNum} · start`
+                  : `Phrase ${phraseNum} · mid`
+
+                return (
+                  <div
+                    key={`db-${i}`}
+                    className="absolute top-0 bottom-0 w-6 -translate-x-1/2 cursor-pointer flex items-start"
+                    style={{ left: `${(time / trackDuration) * 100}%` }}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      e.preventDefault()
+                      if (wavesurferRef.current && trackDuration) {
+                        wavesurferRef.current.seekTo(time / trackDuration)
+                      }
+                    }}
+                    onMouseEnter={(e) => {
+                      setHoverInfo({
+                        type: 'bar',
+                        time,
+                        clientX: e.clientX,
+                        clientY: e.clientY,
+                        label
+                      })
+                    }}
+                    onMouseLeave={() => setHoverInfo(null)}
+                  >
+                    {/* Visual line - top aligned */}
+                    <div className={`w-0.5 ${height} ${barColor} hover:bg-white/60 transition-colors duration-100 mx-auto`} />
+                  </div>
+                )
+              }
+
+              // Regular bars - quarter height, top aligned
+              return (
+                <div
+                  key={`db-${i}`}
+                  className={`absolute top-0 w-0.5 ${height} ${barColor} pointer-events-none`}
+                  style={{ left: `${(time / trackDuration) * 100}%` }}
+                />
+              )
+            })}
           </div>
 
-          {/* Waveform container - MIDDLE (expanded) */}
-          <div className="bg-black/20 relative flex-1 flex items-center">
+          {/* Waveform container - MIDDLE (expanded, clickable for scrubbing) */}
+          <div
+            className="bg-black/20 relative flex-1 flex items-center cursor-pointer"
+            onClick={(e) => {
+              if (!wavesurferRef.current || !trackDuration) return
+              const rect = e.currentTarget.getBoundingClientRect()
+              const percent = (e.clientX - rect.left) / rect.width
+              wavesurferRef.current.seekTo(percent)
+            }}
+            onMouseMove={(e) => {
+              if (!trackDuration) return
+              const rect = e.currentTarget.getBoundingClientRect()
+              const percent = (e.clientX - rect.left) / rect.width
+              setHoverInfo({
+                type: 'waveform',
+                time: percent * trackDuration,
+                clientX: e.clientX,
+                clientY: e.clientY,
+                label: null
+              })
+            }}
+          >
             {/* Loading state */}
             {loading && (
               <div className="absolute inset-0 flex items-center justify-center bg-black/30 z-10">
@@ -346,42 +475,99 @@ export default function TrackCard({
             )}
 
             {/* WaveSurfer container */}
-            <div ref={containerRef} className="w-full" />
+            <div ref={containerRef} className="w-full pointer-events-none" />
           </div>
 
-          {/* Segment labels - BOTTOM */}
+          {/* Segment labels - BOTTOM (clickable for scrubbing) */}
           {segments.length > 0 && duration > 0 && (
-            <div className="relative h-5 flex bg-black/30 border-t border-white/10">
-              {segments.map((seg, i) => {
-                const nextSeg = segments[i + 1]
-                const sameAsNext = nextSeg && seg.label === nextSeg.label
-                return (
-                  <div
-                    key={i}
-                    className="h-full flex items-center justify-center text-[9px] uppercase tracking-wider"
-                    style={{
-                      width: `${((seg.end - seg.start) / duration) * 100}%`,
-                      color: textColor,
-                      opacity: 0.8,
-                      borderRight: i < segments.length - 1
-                        ? sameAsNext
-                          ? '1px solid rgba(0,0,0,0.3)'
-                          : '2px solid rgba(255,255,255,0.3)'
-                        : 'none',
-                    }}
-                  >
-                    <span className="truncate px-1">{seg.label}</span>
-                  </div>
-                )
-              })}
+            <div
+              className="relative h-5 bg-black/30 border-t border-white/10 cursor-pointer"
+              onClick={(e) => {
+                if (!wavesurferRef.current || !trackDuration) return
+                const rect = e.currentTarget.getBoundingClientRect()
+                const percent = (e.clientX - rect.left) / rect.width
+                wavesurferRef.current.seekTo(percent)
+              }}
+            >
+              {/* Segment labels with integrated dividers */}
+              <div className="absolute inset-0 flex">
+                {segments.map((seg, i) => {
+                  const nextSeg = segments[i + 1]
+                  const sameAsNext = nextSeg && seg.label === nextSeg.label
+                  const isDifferentTransition = nextSeg && !sameAsNext
+
+                  return (
+                    <div
+                      key={i}
+                      className="h-full flex items-center justify-center text-[9px] uppercase tracking-wider relative"
+                      style={{
+                        width: `${((seg.end - seg.start) / duration) * 100}%`,
+                        color: textColor,
+                        opacity: 0.8,
+                      }}
+                    >
+                      <span className="truncate px-1 pointer-events-none">{seg.label}</span>
+
+                      {/* Divider at end of segment */}
+                      {i < segments.length - 1 && (
+                        isDifferentTransition ? (
+                          // Full height divider for different transitions - clickable
+                          <div
+                            className="absolute right-0 top-0 bottom-0 w-10 cursor-pointer z-20 flex items-center justify-center translate-x-1/2"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              e.preventDefault()
+                              if (wavesurferRef.current && trackDuration) {
+                                wavesurferRef.current.seekTo(nextSeg.start / trackDuration)
+                              }
+                            }}
+                            onMouseEnter={(e) => {
+                              setHoverInfo({
+                                type: 'section',
+                                time: nextSeg.start,
+                                clientX: e.clientX,
+                                clientY: e.clientY,
+                                label: `${seg.label} → ${nextSeg.label}`
+                              })
+                            }}
+                            onMouseLeave={() => setHoverInfo(null)}
+                          >
+                            {/* Visual line - full height, matches bar opacity */}
+                            <div className="w-0.5 h-full bg-white/30 hover:bg-white/60 transition-colors duration-100" />
+                          </div>
+                        ) : (
+                          // Half height divider for same-label - bottom aligned, still clickable
+                          <div
+                            className="absolute right-0 top-0 bottom-0 w-10 cursor-pointer z-20 flex items-end justify-center translate-x-1/2"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              e.preventDefault()
+                              if (wavesurferRef.current && trackDuration) {
+                                wavesurferRef.current.seekTo(nextSeg.start / trackDuration)
+                              }
+                            }}
+                            onMouseEnter={(e) => {
+                              setHoverInfo({
+                                type: 'section',
+                                time: nextSeg.start,
+                                clientX: e.clientX,
+                                clientY: e.clientY,
+                                label: `${seg.label} → ${nextSeg.label}`
+                              })
+                            }}
+                            onMouseLeave={() => setHoverInfo(null)}
+                          >
+                            {/* Visual line - half height, bottom aligned */}
+                            <div className="w-0.5 h-1/2 bg-white/30 hover:bg-white/60 transition-colors duration-100" />
+                          </div>
+                        )
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
             </div>
           )}
-        </div>
-
-        {/* Time display */}
-        <div className="flex justify-between text-[10px] mt-2 px-0.5" style={{ color: subtextColor }}>
-          <span className="font-mono">{formatTime(currentTime)}</span>
-          <span className="font-mono">{formatTime(duration || analysis?.duration || track?.duration)}</span>
         </div>
       </div>
     </div>

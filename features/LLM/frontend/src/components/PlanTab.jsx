@@ -1,8 +1,57 @@
 import { useState, useEffect } from 'react'
 import TrackCard from './TrackCard'
+import { getWeightedScore } from '../utils/compatibility'
 
-export default function PlanTab({ trackA, trackB, analysisA, analysisB, onSwap, onEditTransition, onRemoveA, onRemoveB }) {
+export default function PlanTab({
+  trackA,
+  trackB,
+  analysisA,
+  analysisB,
+  onSwap,
+  onEditTransition,
+  onRemoveA,
+  onRemoveB,
+  onAddTrack,
+  onTrackClick,
+  // Navigation props
+  currentTransition = 0,
+  totalTracks = 0,
+  onPrevTransition,
+  onNextTransition,
+}) {
   const [comparison, setComparison] = useState(null)
+  const [isDragOver, setIsDragOver] = useState(false)
+
+  // Handle drag events for drop zone
+  const handleDragOver = (e) => {
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'copy'
+    setIsDragOver(true)
+  }
+
+  const handleDragLeave = (e) => {
+    // Only trigger if leaving the container entirely
+    if (!e.currentTarget.contains(e.relatedTarget)) {
+      setIsDragOver(false)
+    }
+  }
+
+  const handleDrop = (e) => {
+    e.preventDefault()
+    setIsDragOver(false)
+    try {
+      const trackData = JSON.parse(e.dataTransfer.getData('application/json'))
+      if (trackData && onAddTrack) {
+        onAddTrack(trackData)
+      }
+    } catch (err) {
+      console.error('Failed to parse dropped track:', err)
+    }
+  }
+
+  const hasPrev = currentTransition > 0
+  const hasNext = currentTransition < totalTracks - 2
+  const totalTransitions = Math.max(0, totalTracks - 1)
 
   // Calculate comparison when both tracks have analysis
   useEffect(() => {
@@ -13,43 +62,56 @@ export default function PlanTab({ trackA, trackB, analysisA, analysisB, onSwap, 
     }
   }, [analysisA, analysisB])
 
-  // Get overall compatibility rating - weighted average approach
+  // Get overall compatibility rating - uses shared utility for consistent weighting
   const getOverallRating = () => {
-    if (!comparison) return null
+    if (!analysisA || !analysisB) return null
 
-    // Score: good=2, neutral=1, bad=0
-    const scoreMap = { good: 2, neutral: 1, bad: 0 }
-    const weights = { bpm: 0.35, key: 0.35, genre: 0.15, energy: 0.15 }
+    // Use shared utility for weighted score calculation
+    const avgScore = getWeightedScore(analysisA, analysisB)
 
-    let totalScore = 0
-    let totalWeight = 0
-
-    for (const [category, weight] of Object.entries(weights)) {
-      const rating = comparison[category]?.rating
-      if (rating) {
-        totalScore += scoreMap[rating] * weight
-        totalWeight += weight
-      }
-    }
-
-    const avgScore = totalWeight > 0 ? totalScore / totalWeight : 0
-
-    // 1.5+ = Great, 0.8-1.5 = Good, <0.8 = Challenging
-    if (avgScore >= 1.5) return { label: 'Great Match', color: 'text-emerald-400', bg: 'bg-emerald-500/20', border: 'border-emerald-500/30' }
-    if (avgScore >= 0.8) return { label: 'Good', color: 'text-amber-400', bg: 'bg-amber-500/20', border: 'border-amber-500/30' }
-    return { label: 'Challenging', color: 'text-red-400', bg: 'bg-red-500/20', border: 'border-red-500/30' }
+    // 1.5+ = Great, 0.8-1.5 = Decent, <0.8 = Challenging
+    if (avgScore >= 1.5) return { label: 'Great Match', color: 'text-emerald-400', bg: 'bg-emerald-500/20', border: 'border-emerald-500/30', dotColor: 'bg-emerald-400' }
+    if (avgScore >= 0.8) return { label: 'Decent', color: 'text-neutral-800', bg: 'bg-white/80', border: 'border-white/50', dotColor: 'bg-neutral-300' }
+    return { label: 'Challenging', color: 'text-red-400', bg: 'bg-red-500/20', border: 'border-red-500/30', dotColor: 'bg-red-400' }
   }
 
   const overall = getOverallRating()
 
   return (
-    <div className="h-full flex flex-col gap-3">
+    <div
+      className={`h-full flex flex-col gap-3 relative transition-all duration-200 ${
+        isDragOver ? 'ring-2 ring-emerald-500/50 ring-inset bg-emerald-500/5' : ''
+      }`}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {/* Drop indicator overlay - covers everything */}
+      {isDragOver && (
+        <div className="absolute inset-0 z-[100] flex items-center justify-center pointer-events-none bg-neutral-950/70 backdrop-blur-[2px]">
+          <div className="px-6 py-3 bg-emerald-500/30 border-2 border-emerald-400/60 rounded-xl shadow-2xl shadow-emerald-500/20">
+            <span className="text-emerald-300 text-base font-medium">Drop to add to set</span>
+          </div>
+        </div>
+      )}
+
+      {/* Previous transition - glow effect */}
+      {hasPrev && (
+        <div
+          className="absolute -top-4 -left-4 -right-4 h-4 z-30 cursor-pointer group"
+          onClick={onPrevTransition}
+        >
+          <div className="absolute inset-x-0 bottom-0 h-1 bg-white/40 blur-sm opacity-0 group-hover:opacity-100 transition-opacity duration-200" />
+        </div>
+      )}
+
       {/* Track A */}
       <TrackCard
         track={trackA}
         analysis={analysisA}
         isTrackB={false}
         onRemove={onRemoveA}
+        onTrackClick={onTrackClick}
       />
 
       {/* Comparison Bar with controls - always visible when at least one track */}
@@ -77,9 +139,9 @@ export default function PlanTab({ trackA, trackB, analysisA, analysisB, onSwap, 
             <div className="w-px h-4 bg-neutral-700" />
             <ComparisonBadge label="Key" comp={comparison?.key} />
             <div className="w-px h-4 bg-neutral-700" />
-            <ComparisonBadge label="Genre" comp={comparison?.genre} />
-            <div className="w-px h-4 bg-neutral-700" />
             <ComparisonBadge label="Energy" comp={comparison?.energy} />
+            <div className="w-px h-4 bg-neutral-700" />
+            <ComparisonBadge label="Genre" comp={comparison?.genre} />
 
             {/* Overall rating */}
             <div className="w-px h-4 bg-neutral-600" />
@@ -92,6 +154,7 @@ export default function PlanTab({ trackA, trackB, analysisA, analysisB, onSwap, 
                 --
               </span>
             )}
+
           </div>
 
           {/* Edit transition button - right island */}
@@ -118,7 +181,18 @@ export default function PlanTab({ trackA, trackB, analysisA, analysisB, onSwap, 
         analysis={analysisB}
         isTrackB={true}
         onRemove={onRemoveB}
+        onTrackClick={onTrackClick}
       />
+
+      {/* Next transition - glow effect */}
+      {hasNext && (
+        <div
+          className="absolute -bottom-4 -left-4 -right-4 h-4 z-30 cursor-pointer group"
+          onClick={onNextTransition}
+        >
+          <div className="absolute inset-x-0 top-0 h-1 bg-white/40 blur-sm opacity-0 group-hover:opacity-100 transition-opacity duration-200" />
+        </div>
+      )}
     </div>
   )
 }
@@ -129,7 +203,7 @@ function ComparisonBadge({ label, comp }) {
 
   const colors = {
     good: 'text-emerald-400',
-    neutral: 'text-amber-400',
+    neutral: 'text-neutral-300',
     bad: 'text-red-400'
   }
 

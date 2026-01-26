@@ -5,6 +5,7 @@ export default function LeftSidebar({
   onToggle,
   onImportClick,
   onAddTrack,
+  onTrackClick,
   refreshTrigger,
   addButtonLabel = 'Add to Timeline'
 }) {
@@ -174,6 +175,7 @@ export default function LeftSidebar({
                         key={track.filepath}
                         track={track}
                         onAddTrack={onAddTrack}
+                        onTrackClick={onTrackClick}
                         showArtist={false}
                         addLabel={addButtonLabel}
                       />
@@ -190,6 +192,7 @@ export default function LeftSidebar({
                 key={track.filepath}
                 track={track}
                 onAddTrack={onAddTrack}
+                onTrackClick={onTrackClick}
                 showArtist={true}
                 addLabel={addButtonLabel}
               />
@@ -215,19 +218,38 @@ export default function LeftSidebar({
   )
 }
 
-function TrackItem({ track, onAddTrack, showArtist, addLabel = 'Add' }) {
+function TrackItem({ track, onAddTrack, onTrackClick, showArtist, addLabel = 'Add' }) {
   const isReady = track.analyzed
 
+  const handleDragStart = (e) => {
+    if (!isReady) {
+      e.preventDefault()
+      return
+    }
+    e.dataTransfer.setData('application/json', JSON.stringify(track))
+    e.dataTransfer.effectAllowed = 'copy'
+  }
+
+  const handleClick = () => {
+    // Allow clicking even if not analyzed (for edit mode / reanalyze)
+    onTrackClick?.(track)
+  }
+
+  const handleDoubleClick = () => {
+    if (!isReady) return
+    onAddTrack?.(track)
+  }
+
   return (
-    <button
-      onClick={() => isReady && onAddTrack?.(track)}
-      disabled={!isReady}
-      className={`w-full text-left px-2 py-1.5 rounded transition-colors group flex items-center gap-2 ${
-        isReady
-          ? 'hover:bg-neutral-800 cursor-pointer'
-          : 'opacity-50 cursor-not-allowed'
+    <div
+      draggable={isReady}
+      onDragStart={handleDragStart}
+      onClick={handleClick}
+      onDoubleClick={handleDoubleClick}
+      className={`w-full text-left px-2 py-1.5 rounded transition-colors group flex items-center gap-2 hover:bg-neutral-800 cursor-pointer ${
+        isReady ? '' : 'opacity-50'
       }`}
-      title={isReady ? addLabel : 'Analyzing...'}
+      title={isReady ? 'Click for details, double-click to add, or drag' : 'Click to edit or reanalyze'}
     >
       {/* Album art */}
       <div className="w-8 h-8 rounded bg-neutral-800 flex-shrink-0 flex items-center justify-center overflow-hidden">
@@ -272,6 +294,6 @@ function TrackItem({ track, onAddTrack, showArtist, addLabel = 'Add' }) {
           <span className="text-[10px] text-blue-400">Analyzing</span>
         </div>
       )}
-    </button>
+    </div>
   )
 }

@@ -26,13 +26,19 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
-    # Track metadata from Spotify (cover art, etc.)
+    # Track metadata from Spotify (cover art, etc.) and user overrides
     conn.execute("""
         CREATE TABLE IF NOT EXISTS track_metadata (
             filepath TEXT PRIMARY KEY,
             spotify_id TEXT,
             cover_url TEXT,
             colors_json TEXT,
+            youtube_url TEXT,
+            user_title TEXT,
+            user_artist TEXT,
+            user_bpm REAL,
+            user_key TEXT,
+            user_genre TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
@@ -76,6 +82,14 @@ def store_cached(file_hash: str, filename: str, analysis: dict):
     conn.close()
 
 
+def clear_cache(file_hash: str):
+    """Remove a cached analysis by file hash."""
+    conn = _get_conn()
+    conn.execute("DELETE FROM track_analysis WHERE file_hash = ?", (file_hash,))
+    conn.commit()
+    conn.close()
+
+
 def get_all_cached_hashes() -> set[str]:
     """Get all file hashes that have been analyzed."""
     conn = _get_conn()
@@ -111,15 +125,16 @@ def store_track_metadata(
     filepath: str,
     spotify_id: str | None,
     cover_url: str | None,
-    colors: dict | None = None
+    colors: dict | None = None,
+    youtube_url: str | None = None
 ):
     """Store track metadata from Spotify."""
     conn = _get_conn()
     colors_json = json.dumps(colors) if colors else None
     conn.execute(
-        """INSERT OR REPLACE INTO track_metadata (filepath, spotify_id, cover_url, colors_json)
-           VALUES (?, ?, ?, ?)""",
-        (filepath, spotify_id, cover_url, colors_json)
+        """INSERT OR REPLACE INTO track_metadata (filepath, spotify_id, cover_url, colors_json, youtube_url)
+           VALUES (?, ?, ?, ?, ?)""",
+        (filepath, spotify_id, cover_url, colors_json, youtube_url)
     )
     conn.commit()
     conn.close()
@@ -129,7 +144,9 @@ def get_track_metadata(filepath: str) -> Optional[dict]:
     """Get track metadata by filepath."""
     conn = _get_conn()
     row = conn.execute(
-        "SELECT spotify_id, cover_url, colors_json, created_at FROM track_metadata WHERE filepath = ?",
+        """SELECT spotify_id, cover_url, colors_json, youtube_url,
+                  user_title, user_artist, user_bpm, user_key, user_genre,
+                  created_at FROM track_metadata WHERE filepath = ?""",
         (filepath,)
     ).fetchone()
     conn.close()
@@ -140,20 +157,92 @@ def get_track_metadata(filepath: str) -> Optional[dict]:
             "spotify_id": row["spotify_id"],
             "cover_url": row["cover_url"],
             "colors": colors,
+            "youtube_url": row["youtube_url"],
+            "user_title": row["user_title"],
+            "user_artist": row["user_artist"],
+            "user_bpm": row["user_bpm"],
+            "user_key": row["user_key"],
+            "user_genre": row["user_genre"],
             "added_at": row["created_at"],
         }
     return None
 
 
+def update_track_youtube_url(filepath: str, youtube_url: str | None):
+    """Update just the youtube_url for a track."""
+    conn = _get_conn()
+    conn.execute(
+        "UPDATE track_metadata SET youtube_url = ? WHERE filepath = ?",
+        (youtube_url, filepath)
+    )
+    conn.commit()
+    conn.close()
+
+
+def update_track_user_overrides(
+    filepath: str,
+    title: str | None = None,
+    artist: str | None = None,
+    bpm: float | None = None,
+    key: str | None = None,
+    genre: str | None = None,
+    source_url: str | None = None
+):
+    """Update user override fields for a track."""
+    conn = _get_conn()
+    # First ensure the record exists
+    existing = conn.execute(
+        "SELECT filepath FROM track_metadata WHERE filepath = ?",
+        (filepath,)
+    ).fetchone()
+
+    if existing:
+        # Update existing record
+        conn.execute(
+            """UPDATE track_metadata SET
+               user_title = COALESCE(?, user_title),
+               user_artist = COALESCE(?, user_artist),
+               user_bpm = COALESCE(?, user_bpm),
+               user_key = COALESCE(?, user_key),
+               user_genre = COALESCE(?, user_genre),
+               youtube_url = COALESCE(?, youtube_url)
+               WHERE filepath = ?""",
+            (title, artist, bpm, key, genre, source_url, filepath)
+        )
+    else:
+        # Create new record with user overrides
+        conn.execute(
+            """INSERT INTO track_metadata
+               (filepath, user_title, user_artist, user_bpm, user_key, user_genre, youtube_url)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (filepath, title, artist, bpm, key, genre, source_url)
+        )
+
+    conn.commit()
+    conn.close()
+
+
 def _migrate_db():
     """Run database migrations for schema changes."""
     conn = _get_conn()
-    # Check if colors_json column exists
+    # Check which columns exist
     cursor = conn.execute("PRAGMA table_info(track_metadata)")
     columns = [row[1] for row in cursor.fetchall()]
     if "colors_json" not in columns:
         conn.execute("ALTER TABLE track_metadata ADD COLUMN colors_json TEXT")
-        conn.commit()
+    if "youtube_url" not in columns:
+        conn.execute("ALTER TABLE track_metadata ADD COLUMN youtube_url TEXT")
+    if "user_title" not in columns:
+        conn.execute("ALTER TABLE track_metadata ADD COLUMN user_title TEXT")
+    if "user_artist" not in columns:
+        conn.execute("ALTER TABLE track_metadata ADD COLUMN user_artist TEXT")
+    if "user_bpm" not in columns:
+        conn.execute("ALTER TABLE track_metadata ADD COLUMN user_bpm REAL")
+    if "user_key" not in columns:
+        conn.execute("ALTER TABLE track_metadata ADD COLUMN user_key TEXT")
+    if "user_genre" not in columns:
+        conn.execute("ALTER TABLE track_metadata ADD COLUMN user_genre TEXT")
+    conn.commit()
     conn.close()
 
 

@@ -34,7 +34,7 @@ from typing import Literal
 
 from analyzers.bpm import detect_bpm
 from analyzers.key import detect_key
-from cache import hash_file, get_cached, store_cached, get_all_cached_hashes, get_cached_by_hash, store_track_metadata, get_track_metadata
+from cache import hash_file, get_cached, store_cached, clear_cache, get_all_cached_hashes, get_cached_by_hash, store_track_metadata, get_track_metadata, update_track_youtube_url, update_track_user_overrides
 from colors import extract_colors_from_url
 
 # Lazy imports for heavy GPU dependencies (allin1/natten, PANNs)
@@ -871,8 +871,8 @@ async def download_track(spotify_id: str, background_tasks: BackgroundTasks, you
             if cover_url:
                 colors = extract_colors_from_url(cover_url)
 
-            # Store Spotify metadata (cover art URL + colors)
-            store_track_metadata(str(filepath), spotify_id, cover_url, colors)
+            # Store Spotify metadata (cover art URL + colors + YouTube URL)
+            store_track_metadata(str(filepath), spotify_id, cover_url, colors, yt_url)
 
             # Transition same job from download -> analysis (one line per song)
             _update_job(download_job_id, type="analysis", progress=0, stage="Queued for analysis...")
@@ -936,23 +936,31 @@ async def list_library(ready_only: bool = False):
             # Get track metadata (cover art)
             track_meta = get_track_metadata(str(filepath))
 
+            # Use user overrides if available, otherwise use file system / analysis values
             track_data = {
-                "artist": artist_dir.name,
-                "title": filepath.stem,
+                "artist": (track_meta.get("user_artist") if track_meta else None) or artist_dir.name,
+                "title": (track_meta.get("user_title") if track_meta else None) or filepath.stem,
                 "filepath": str(filepath),
                 "size_mb": round(filepath.stat().st_size / (1024 * 1024), 2),
                 "analyzed": analyzed,
                 "cover_url": track_meta.get("cover_url") if track_meta else None,
                 "colors": track_meta.get("colors") if track_meta else None,
                 "spotify_id": track_meta.get("spotify_id") if track_meta else None,
+                "youtube_url": track_meta.get("youtube_url") if track_meta else None,
                 "added_at": track_meta.get("added_at") if track_meta else None,
+                # Include raw values for edit mode
+                "raw_artist": artist_dir.name,
+                "raw_title": filepath.stem,
             }
 
-            # Include analysis summary if available
+            # Include analysis summary if available, with user overrides taking precedence
             if analysis_summary:
-                track_data["bpm"] = analysis_summary.get("bpm")
-                track_data["key"] = analysis_summary.get("key")
+                track_data["bpm"] = (track_meta.get("user_bpm") if track_meta else None) or analysis_summary.get("bpm")
+                track_data["key"] = (track_meta.get("user_key") if track_meta else None) or analysis_summary.get("key")
                 track_data["genres"] = analysis_summary.get("genres", [])
+                # User genre override
+                if track_meta and track_meta.get("user_genre"):
+                    track_data["genre"] = track_meta.get("user_genre")
 
             tracks.append(track_data)
 
@@ -1057,10 +1065,13 @@ async def get_cached_analysis(filepath: str):
         file_hash = hash_file(filepath)
         cached = get_cached(file_hash)
         if cached:
-            # Include colors from track metadata
+            # Include colors and youtube_url from track metadata
             track_meta = get_track_metadata(filepath)
-            if track_meta and track_meta.get("colors"):
-                cached["colors"] = track_meta["colors"]
+            if track_meta:
+                if track_meta.get("colors"):
+                    cached["colors"] = track_meta["colors"]
+                if track_meta.get("youtube_url"):
+                    cached["youtube_url"] = track_meta["youtube_url"]
             return cached
         raise HTTPException(status_code=404, detail="Analysis not cached")
     except FileNotFoundError:
@@ -1097,6 +1108,130 @@ async def reanalyze_missing(background_tasks: BackgroundTasks):
     return {"queued": queued}
 
 
+@app.get("/library/compatible")
+async def get_compatible_tracks(filepath: str, limit: int = 12):
+    """
+    Find tracks compatible with the given track for mixing.
+
+    Compatibility is based on:
+    - BPM: within 6% = good, within 10% = okay
+    - Camelot key: same, ±1 number, or relative major/minor
+    """
+    try:
+        # Get source track analysis
+        file_hash = hash_file(filepath)
+        source_analysis = get_cached(file_hash)
+        if not source_analysis:
+            return {"tracks": []}
+
+        source_bpm = source_analysis.get("bpm", {})
+        if isinstance(source_bpm, dict):
+            source_bpm = source_bpm.get("allin1") or source_bpm.get("essentia") or 0
+        source_camelot = source_analysis.get("camelot", "")
+
+        if not source_bpm:
+            return {"tracks": []}
+
+        # Get all tracks from library
+        compatible = []
+
+        for artist_dir in MUSIC_DIR.iterdir():
+            if not artist_dir.is_dir():
+                continue
+
+            for track_path in artist_dir.glob("*.mp3"):
+                # Skip source track
+                if str(track_path) == filepath:
+                    continue
+
+                try:
+                    track_hash = hash_file(str(track_path))
+                    track_analysis = get_cached(track_hash)
+                    if not track_analysis:
+                        continue
+
+                    # Get BPM
+                    track_bpm = track_analysis.get("bpm", {})
+                    if isinstance(track_bpm, dict):
+                        track_bpm = track_bpm.get("allin1") or track_bpm.get("essentia") or 0
+                    if not track_bpm:
+                        continue
+
+                    # Calculate BPM compatibility
+                    bpm_diff_pct = abs(track_bpm - source_bpm) / source_bpm * 100
+                    if bpm_diff_pct > 10:
+                        continue  # Skip if too different
+
+                    bpm_score = 2 if bpm_diff_pct <= 6 else 1
+
+                    # Get Camelot compatibility
+                    track_camelot = track_analysis.get("camelot", "")
+                    key_score = _calculate_camelot_score(source_camelot, track_camelot)
+
+                    # Combined score (BPM and Key equally weighted)
+                    total_score = bpm_score + key_score
+
+                    # Get track metadata
+                    track_meta = get_track_metadata(str(track_path))
+
+                    compatible.append({
+                        "filepath": str(track_path),
+                        "title": track_meta.get("title", track_path.stem) if track_meta else track_path.stem,
+                        "artist": track_meta.get("artist", artist_dir.name) if track_meta else artist_dir.name,
+                        "cover_url": track_meta.get("cover_url") if track_meta else None,
+                        "bpm": round(track_bpm),
+                        "camelot": track_camelot,
+                        "score": total_score,
+                        "analyzed": True,
+                        "analysis": track_analysis,  # Full analysis for frontend compatibility calc
+                    })
+                except Exception:
+                    continue
+
+        # Sort by score (descending) and limit
+        compatible.sort(key=lambda x: x["score"], reverse=True)
+        return {"tracks": compatible[:limit]}
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+def _calculate_camelot_score(camelot_a: str, camelot_b: str) -> int:
+    """
+    Calculate Camelot key compatibility score.
+    Returns: 2 = perfect, 1 = good, 0 = clash
+    """
+    if not camelot_a or not camelot_b:
+        return 1  # Neutral if missing
+
+    if camelot_a == camelot_b:
+        return 2  # Same key
+
+    try:
+        num_a = int(camelot_a[:-1])
+        letter_a = camelot_a[-1]
+        num_b = int(camelot_b[:-1])
+        letter_b = camelot_b[-1]
+    except (ValueError, IndexError):
+        return 1  # Can't parse, assume neutral
+
+    # Same number, different letter (relative major/minor)
+    if num_a == num_b and letter_a != letter_b:
+        return 2
+
+    # Adjacent numbers (with wraparound 1-12)
+    if letter_a == letter_b:
+        diff = abs(num_b - num_a)
+        if diff > 6:
+            diff = 12 - diff  # Wrap around
+        if diff == 1:
+            return 2  # Energy shift, great for mixing
+        if diff == 2:
+            return 1  # Workable
+
+    return 0  # Key clash
+
+
 @app.get("/library/audio")
 async def serve_audio(artist: str, title: str):
     """Serve audio file for playback."""
@@ -1111,3 +1246,91 @@ async def serve_audio(artist: str, title: str):
         media_type="audio/mpeg",
         filename=filepath.name,
     )
+
+
+# ============================================================================
+# Track Management Endpoints (Edit Mode)
+# ============================================================================
+
+@app.put("/library/track")
+async def update_track_metadata(data: dict):
+    """
+    Update track metadata. Stores user overrides in track_metadata table.
+    """
+    try:
+        filepath = data.get("filepath")
+        if not filepath:
+            raise HTTPException(status_code=400, detail="filepath required")
+
+        # Save user overrides to track_metadata (persistent storage)
+        update_track_user_overrides(
+            filepath=filepath,
+            title=data.get("title"),
+            artist=data.get("artist"),
+            bpm=data.get("bpm"),
+            key=data.get("key"),
+            genre=data.get("genre"),
+            source_url=data.get("source_url")
+        )
+
+        return {"status": "ok"}
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/library/reanalyze")
+async def reanalyze_track(data: dict, background_tasks: BackgroundTasks):
+    """
+    Trigger reanalysis of a track.
+    """
+    try:
+        filepath = data.get("filepath")
+        if not filepath:
+            raise HTTPException(status_code=400, detail="filepath required")
+
+        if not Path(filepath).exists():
+            raise HTTPException(status_code=404, detail="File not found")
+
+        # Clear existing cache
+        file_hash = hash_file(filepath)
+        clear_cache(file_hash)
+
+        # Queue reanalysis in background
+        background_tasks.add_task(analyze_file_background, filepath)
+
+        return {"status": "queued"}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+async def analyze_file_background(filepath: str):
+    """Background task to analyze a file."""
+    try:
+        from pathlib import Path
+        audio_path = Path(filepath)
+        if audio_path.exists():
+            await run_full_analysis(str(audio_path))
+    except Exception as e:
+        print(f"Background analysis error for {filepath}: {e}")
+
+
+@app.delete("/library/track")
+async def delete_track(filepath: str):
+    """
+    Soft delete a track - removes analysis from cache but keeps the file.
+    """
+    try:
+        if not filepath:
+            raise HTTPException(status_code=400, detail="filepath required")
+
+        file_hash = hash_file(filepath)
+        clear_cache(file_hash)
+
+        return {"status": "deleted"}
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
